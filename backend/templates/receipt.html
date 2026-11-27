@@ -233,7 +233,7 @@
   <div class="separator-bar"></div>
 
   <div class="receipt-header">
-    <div class="receipt-title">PAYMENT RECEIPT</div>
+    <div class="receipt-title">{{receipt_title}}</div>
     <div class="receipt-date">{{date}}</div>
   </div>
 
@@ -334,6 +334,8 @@
   </div>
 
   {{overpayment_summary_html}}
+
+  {{utilization_summary_html}}
 
   <div style="margin-top:10px;padding:8px;border:1px solid #16a34a;border-radius:6px;background:#f0fdf4;font-size:10px;color:#166534;text-align:center;">
     Thank you for your payment. This receipt is computer-generated and does not require a signature.

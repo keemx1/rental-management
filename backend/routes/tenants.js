@@ -535,9 +535,44 @@ router.get('/:id/profile', async (req, res) => {
 
     const house = tenant.house_id ? await store.getHouse(tenant.house_id) : null;
     const allPayments = await store.listPayments();
+    // The tenant's own live rows PLUS deposit rows allocated to them (exit
+    // cancellation / unit transfer keep the ORIGINAL deposit payment identity
+    // attached to the tenant via the allocation columns).
     const payments = allPayments
-      .filter(p => p.tenant_code === tenant.tenant_code && (p.tenancy_id == null))
+      .filter(p => (p.tenant_code === tenant.tenant_code && (p.tenancy_id == null)) || p.allocation_tenant_code === tenant.tenant_code)
       .slice(0, 50);
+    // DEPOSIT REFUND UTILIZATION entries — internal allocations of an
+    // existing deposit refund (never cash) — shown in the tenant's Payment
+    // History with their own internal reference + receipt.
+    try {
+      const utilRows = await store.listDepositRefundUtilizations({ tenantCode: tenant.tenant_code });
+      for (const u of utilRows) {
+        const isSdu = u.settlement_mode === 'security_deposit_utilization';
+        const isSource = u.original_tenant_code === tenant.tenant_code;
+        payments.push({
+          id: isSdu && u.receipt_document_id ? `sdu:${u.receipt_document_id}` : `dru-${u.id}`,
+          kind: isSdu ? 'security_deposit_utilization' : 'deposit_refund_utilization',
+          direction: isSource ? 'source' : 'destination',
+          payment_type: isSdu ? 'security_deposit_utilization' : 'deposit_refund_utilization',
+          status: 'Approved',
+          amount: Number(u.amount_utilized || 0),
+          payment_date: u.utilization_date instanceof Date
+            ? `${u.utilization_date.getFullYear()}-${String(u.utilization_date.getMonth() + 1).padStart(2, '0')}-${String(u.utilization_date.getDate()).padStart(2, '0')}`
+            : String(u.utilization_date || '').slice(0, 10),
+          receipt_number: isSdu ? (u.receipt_number || u.utilization_ref) : u.utilization_ref,
+          mpesa_reference: u.original_deposit_reference || null,
+          notes: isSdu
+            ? `${isSource ? 'REFUNDED – VIA DEPOSIT UTILIZATION' : 'SECURITY DEPOSIT UTILIZATION RECEIVED'} — ${u.source_unit || u.original_tenant_code} → ${u.destination_unit || u.destination_tenant_code} · ${u.settlement_label || ''} (internal allocation, not cash)`
+            : `Deposit refund utilization — ${u.source_unit || u.original_tenant_code} → ${u.destination_unit || u.destination_tenant_code} (internal allocation, not cash)`,
+          settlement_status: u.settlement_mode === 'security_deposit_utilization'
+            ? (Number(u.remaining_outstanding || 0) <= 0 ? 'FULLY PAID' : 'PARTIALLY PAID')
+            : null,
+          receipt_document_id: u.receipt_document_id || null,
+          tenant_name: tenant.name,
+          tenant_code: tenant.tenant_code,
+        });
+      }
+    } catch (_) { /* utilizations are additive — never block the profile */ }
 
     const approvedPayments = payments.filter(p => p.status === 'Approved');
     const approvedRentPayments = approvedPayments.filter(p => !p.payment_type || p.payment_type === 'rent');
@@ -588,6 +623,11 @@ router.get('/:id/profile', async (req, res) => {
     else if (arrears > 0) paymentStatus = 'Arrears';
     const paymentPercent = rentAmount > 0 ? Math.round((rentPaidThisMonth / rentAmount) * 100) : 0;
 
+    // ORIGINAL deposit payment identity (transaction code / receipt / date) —
+    // permanently linked to the TENANT across exit cancellations, deposit
+    // restorations and unit transfers (never regenerated).
+    const depositPayment = await store.getDepositPaymentFor(tenant.tenant_code).catch(() => null);
+
     res.json({
       tenant,
       house,
@@ -613,6 +653,12 @@ router.get('/:id/profile', async (req, res) => {
         deposit_paid: depositPaid,
         deposit_shortfall: depositShortfall,
         deposit_status: depositAmount > 0 ? (depositPaid >= depositAmount ? 'Paid' : 'Unpaid') : 'N/A',
+        deposit_reference: depositPayment ? {
+          code: depositPayment.mpesa_reference || null,
+          receipt_number: depositPayment.receipt_number || null,
+          payment_date: depositPayment.payment_date_text || (depositPayment.payment_date ? String(depositPayment.payment_date).slice(0, 10) : null),
+          amount: Number(depositPayment.amount || 0),
+        } : null,
         garbage_fee_amount: garbageFeeAmount,
         garbage_fee_paid: garbageFeePaid,
         garbage_fee_shortfall: garbageShortfall,

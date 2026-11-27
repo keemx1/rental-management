@@ -93,21 +93,21 @@ async function getObligations() {
   // ── C. Tenant liabilities ───────────────────────────────────────────────
   try {
     const refunds = (await query(
-      `SELECT dr.id, dr.tenant_code, dr.refundable_amount, dr.amount_refunded, dr.refund_status,
+      `SELECT dr.id, dr.tenant_code, dr.refundable_amount, dr.amount_refunded, dr.amount_utilized, dr.refund_status,
               dr.refund_due_date::text AS refund_due_date, ei.exit_number, t.name AS tenant_name,
               ei.property_name, ei.unit_label
          FROM deposit_refunds dr
          LEFT JOIN tenants t ON t.tenant_code = dr.tenant_code
          LEFT JOIN exit_invoices ei ON ei.id = dr.exit_invoice_id
-        WHERE dr.refund_status IN ('pending','due_soon','due_today','overdue')
-          AND (dr.refundable_amount - COALESCE(dr.amount_refunded,0)) > 0
+        WHERE dr.refund_status IN ('pending','due_soon','due_today','overdue','partially_refunded')
+          AND GREATEST(0, dr.refundable_amount - COALESCE(dr.amount_refunded,0) - COALESCE(dr.amount_utilized,0)) > 0
         ORDER BY dr.refund_due_date NULLS LAST`
     )).rows;
     for (const r of refunds) {
       const overdue = r.refund_status === 'overdue' || (r.refund_due_date && r.refund_due_date < t);
       add('tenant_liabilities', `deposit_refund:${r.id}`, {
         title: `Deposit refund due — ${r.tenant_name || r.tenant_code}`,
-        amount: round2(Number(r.refundable_amount) - Number(r.amount_refunded || 0)),
+        amount: round2(Number(r.refundable_amount) - Number(r.amount_refunded || 0) - Number(r.amount_utilized || 0)),
         party: r.tenant_name || r.tenant_code,
         property: [r.property_name, r.unit_label].filter(Boolean).join(' · '),
         due_date: r.refund_due_date, due: !!overdue,

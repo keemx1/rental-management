@@ -234,6 +234,42 @@ function buildAllocationHtml(allocation) {
   return rows.join('');
 }
 
+// SECURITY DEPOSIT UTILIZATION summary — appended INSIDE the existing payment
+// receipt template (no second receipt module/template). Ordinary receipts pass
+// no utilization object and render no extra block.
+function buildUtilizationSummaryHtml(u) {
+  if (!u) return '';
+  const e = (v) => escDocText(v ?? '—');
+  const allocations = Array.isArray(u.allocations) ? u.allocations : [];
+  const chargeRows = allocations.length
+    ? allocations.map((a) => `<tr><td>${e(a.description || a.charge_type || 'Charge')}${a.reference ? ` (${e(a.reference)})` : ''}</td><td style="text-align:right;">${KES(a.amount || 0)}</td></tr>`).join('')
+    : '<tr><td>Approved outstanding charges</td><td style="text-align:right;">' + KES(u.amount_applied || 0) + '</td></tr>';
+  const statusLabel = u.fully_settled ? 'FULLY PAID' : 'PARTIALLY PAID';
+  const statusColor = u.fully_settled ? '#166534' : '#92400e';
+  const statusBg = u.fully_settled ? '#f0fdf4' : '#fffbeb';
+  return `
+    <div style="margin-top:10px;border:1px solid #0891b2;border-radius:6px;background:#ecfeff;padding:8px;">
+      <div style="font-weight:800;color:#0e7490;font-size:11px;letter-spacing:.05em;margin-bottom:6px;">SECURITY DEPOSIT UTILIZATION</div>
+      <table style="width:100%;border-collapse:collapse;font-size:10px;color:#164e63;">
+        <tr><td style="padding:2px 0;">Receiving tenancy reference</td><td style="padding:2px 0;text-align:right;font-weight:700;">${e(u.tenancy_reference)}</td></tr>
+        <tr><td style="padding:2px 0;">Receiving tenant</td><td style="padding:2px 0;text-align:right;font-weight:700;">${e(u.tenant_name)}</td></tr>
+        <tr><td style="padding:2px 0;">Property / unit</td><td style="padding:2px 0;text-align:right;font-weight:700;">${e(u.property_name)} · ${e(u.unit)}</td></tr>
+        <tr><td style="padding:2px 0;">Source refund / exit reference</td><td style="padding:2px 0;text-align:right;font-weight:700;">${e(u.source_reference)}</td></tr>
+        <tr><td style="padding:2px 0;">Allocation date</td><td style="padding:2px 0;text-align:right;font-weight:700;">${e(u.allocation_date)}</td></tr>
+        <tr><td style="padding:2px 0;">Internal transaction reference</td><td style="padding:2px 0;text-align:right;font-weight:700;">${e(u.transaction_reference)}</td></tr>
+        <tr><td style="padding:2px 0;">Original deposit reference (preserved)</td><td style="padding:2px 0;text-align:right;font-weight:700;">${e(u.original_deposit_reference)}</td></tr>
+        <tr><td style="padding:2px 0;">Original deposit date (preserved)</td><td style="padding:2px 0;text-align:right;font-weight:700;">${e(u.original_deposit_date)}</td></tr>
+        <tr><td style="padding:2px 0;">Previous outstanding balance</td><td style="padding:2px 0;text-align:right;font-weight:700;">${KES(u.previous_outstanding || 0)}</td></tr>
+        <tr><td style="padding:2px 0;">Amount applied from deposit</td><td style="padding:2px 0;text-align:right;font-weight:700;">${KES(u.amount_applied || 0)}</td></tr>
+        <tr><td style="padding:2px 0;">Remaining balance</td><td style="padding:2px 0;text-align:right;font-weight:700;">${KES(u.remaining_balance || 0)}</td></tr>
+      </table>
+      <div style="font-weight:700;color:#0e7490;font-size:10px;margin-top:6px;">CHARGES APPLIED TO</div>
+      <table style="width:100%;border-collapse:collapse;font-size:10px;color:#164e63;">${chargeRows}</table>
+      <div style="margin-top:6px;padding:4px;border-radius:4px;text-align:center;font-weight:800;font-size:10px;color:${statusColor};background:${statusBg};border:1px solid ${statusColor};">${statusLabel}</div>
+      <div style="margin-top:4px;font-size:9px;color:#0e7490;text-align:center;">Internal settlement of an existing security deposit — no cash, M-Pesa or bank collection.</div>
+    </div>`;
+}
+
 function nextRentDue(tenant, allocation) {
   if (tenant?.rent_due_date) {
     return formatDate(tenant.rent_due_date, { monthFull: true });
@@ -249,8 +285,9 @@ function buildReceiptHtml(tenant, payment, allocation, creditSummary = null) {
   const housePaybill = tenant?.house_id || tenant?.house_paybill_number || '';
   const unitLabel = tenant?.unit_label || tenant?.tenant_code || '';
   const mpesaRef = payment?.mpesa_reference || '—';
-  const paymentType = payment?.payment_type === 'deposit' ? 'Deposit'
-    : payment?.payment_type === 'other' ? 'Other' : 'Rent';
+  const paymentType = payment?.payment_type === 'security_deposit_utilization' ? 'Security Deposit Utilization'
+    : payment?.payment_type === 'deposit' ? 'Deposit'
+      : payment?.payment_type === 'other' ? 'Other' : 'Rent';
   const allocationHtml = buildAllocationHtml(allocation);
 
   // Rent period = billing_period (the rent cycle being paid), NOT payment_date
@@ -261,6 +298,9 @@ function buildReceiptHtml(tenant, payment, allocation, creditSummary = null) {
   return renderTemplate('receipt.html', {
     date: formatDate(payment?.payment_date || null, { monthFull: true }),
     rent_period: rentPeriod,
+    receipt_title: payment?.payment_type === 'security_deposit_utilization'
+      ? 'PAYMENT RECEIPT — SECURITY DEPOSIT UTILIZATION'
+      : 'PAYMENT RECEIPT',
     receipt_no: payment?.receipt_number || '',
     tenant_name: tenant?.name || '',
     unit_label: unitLabel,
@@ -279,6 +319,7 @@ function buildReceiptHtml(tenant, payment, allocation, creditSummary = null) {
     overpayment: KES(allocation?.overpayment ?? 0),
     next_due: nextRentDue(tenant, allocation),
     overpayment_summary_html: buildAccumulatedOverpaymentHtml(payment, allocation, creditSummary),
+    utilization_summary_html: buildUtilizationSummaryHtml(payment?.utilization),
   });
 }
 
@@ -326,13 +367,17 @@ function buildAccumulatedOverpaymentHtml(payment, allocation, creditSummary) {
  * Generate + persist a PDF payment receipt and record it in the documents hub.
  * Returns the stored document row (or null on failure).
  */
-async function generateAndStoreReceipt(tenant, payment, allocation) {
+async function generateAndStoreReceipt(tenant, payment, allocation, creditSummaryOverride) {
   try {
     // Cumulative position AFTER this payment's approval/settlement (the
     // caller persists the payment + credits before requesting the receipt).
-    const creditSummary = await store.getOverpaymentConsolidation(
-      tenant?.tenant_code || tenant?.id
-    ).catch(() => null);
+    // Internal deposit utilizations explicitly pass `null` so historical
+    // overpayments are never implied by a non-cash settlement receipt.
+    const creditSummary = creditSummaryOverride !== undefined
+      ? creditSummaryOverride
+      : await store.getOverpaymentConsolidation(
+        tenant?.tenant_code || tenant?.id
+      ).catch(() => null);
     const html = buildReceiptHtml(tenant, payment, allocation, creditSummary);
     const filename = receiptDocumentName({
       receiptNo: payment?.receipt_number,
@@ -345,7 +390,9 @@ async function generateAndStoreReceipt(tenant, payment, allocation) {
     return await store.createDocument({
       doc_type: 'receipt',
       doc_number: payment?.receipt_number,
-      title: `Payment Receipt ${payment?.receipt_number || ''}`.trim(),
+      title: payment?.payment_type === 'security_deposit_utilization'
+        ? `Payment Receipt — SECURITY DEPOSIT UTILIZATION ${payment?.receipt_number || ''}`.trim()
+        : `Payment Receipt ${payment?.receipt_number || ''}`.trim(),
       filename,
       file_path: pdfPath,
       tenant_code: tenant?.tenant_code || tenant?.id,
@@ -428,7 +475,9 @@ async function generateResolutionReceipt(tenant, payment, resolution) {
     return await store.createDocument({
       doc_type: 'receipt',
       doc_number: payment?.receipt_number,
-      title: `Payment Receipt ${payment?.receipt_number || ''}`.trim(),
+      title: payment?.payment_type === 'security_deposit_utilization'
+        ? `Payment Receipt — SECURITY DEPOSIT UTILIZATION ${payment?.receipt_number || ''}`.trim()
+        : `Payment Receipt ${payment?.receipt_number || ''}`.trim(),
       filename,
       file_path: pdfPath,
       tenant_code: tenant?.tenant_code || tenant?.id,
@@ -522,6 +571,13 @@ function buildTenantStatementHtml(statement, statementNo, dateISO) {
   if (s.advance_rent_until) creditParts.push(`Advance rent paid up to ${formatDate(s.advance_rent_until, { monthFull: true })}`);
   const creditLine = creditParts.length ? creditParts.join(' • ') : (s.advance_rent_balance > 0 ? `Advance rent balance: KES ${KES(s.advance_rent_balance)}` : 'No credit or advance rent on account');
 
+  // ORIGINAL deposit payment identity (transaction code / receipt) — carried
+  // on the statement so the reference follows the tenant everywhere.
+  const depRef = s.deposit_reference || null;
+  const depRefSuffix = depRef && (depRef.code || depRef.receipt_number)
+    ? ` · ${[depRef.code ? `Txn ${depRef.code}` : null, depRef.receipt_number ? `Receipt ${depRef.receipt_number}` : null].filter(Boolean).join(' · ')}`
+    : '';
+
   return renderTemplate('tenant_statement.html', {
     date: formatDate(dateISO, { monthFull: true }),
     statement_no: statementNo,
@@ -531,7 +587,7 @@ function buildTenantStatementHtml(statement, statementNo, dateISO) {
     house_paybill: house.paybill_number || tenant.id || '',
     rent_amount: KES(s.rent_amount),
     outstanding_balance: KES(s.outstanding_balance),
-    deposit: `${KES(s.deposit_paid)} / ${KES(s.deposit_amount)}`,
+    deposit: `${KES(s.deposit_paid)} / ${KES(s.deposit_amount)}${depRefSuffix}`,
     status,
     status_class: statusClass,
     period_label: s.period_label || '',
@@ -764,7 +820,7 @@ function exitInvoiceLinesRows(lines) {
   }).join('');
 }
 
-function buildExitInvoiceHtml(invoice, tenant = {}) {
+function buildExitInvoiceHtml(invoice, tenant = {}, depositPayment = null) {
   const lines = parseItems(invoice.lines);
 
   const rentTreatment = invoice.rent_treatment || 'full_month';
@@ -797,9 +853,22 @@ function buildExitInvoiceHtml(invoice, tenant = {}) {
   // Build refundable items rows
   let refundableRows = '';
   refundableRows += `<tr><td>Deposit Paid</td><td style="text-align: right; color: #166534; font-weight: 600;">KES ${KESNum(depositPaid)}</td></tr>`;
+  // ORIGINAL deposit payment identity (transaction code / receipt / date) —
+  // permanently linked to the tenant and carried across restorations and unit
+  // transfers (never regenerated).
+  if (depositPayment) {
+    const ref = [depositPayment.mpesa_reference ? `Txn ${depositPayment.mpesa_reference}` : null,
+      depositPayment.receipt_number ? `Receipt ${depositPayment.receipt_number}` : null,
+      depositPayment.payment_date ? `paid ${String(depositPayment.payment_date).slice(0, 10)}` : null]
+      .filter(Boolean).join(' · ');
+    refundableRows += `<tr><td>Original deposit transaction reference</td><td style="text-align: right;">${escDocText(ref || '—')}</td></tr>`;
+  } else {
+    refundableRows += `<tr><td>Original deposit transaction reference</td><td style="text-align: right;">— (recorded on tenant account)</td></tr>`;
+  }
   refundableRows += `<tr><td>Water Charges (Refundable)</td><td style="text-align: right; color: #166534; font-weight: 600;">KES ${KESNum(waterCharges)}</td></tr>`;
 
   // Build deduction items rows
+  const voided = !!invoice.exit_cancelled_at;
   let deductionRows = '';
   deductionRows += `<tr><td>Outstanding Balance (arrears, rent, penalties, garbage)</td><td style="text-align: right; font-weight: 600;">KES ${KESNum(outstanding)}</td></tr>`;
   if (lines && lines.length) {
@@ -807,15 +876,22 @@ function buildExitInvoiceHtml(invoice, tenant = {}) {
       const cat = l.category ? l.category.charAt(0).toUpperCase() + l.category.slice(1) : '';
       const desc = l.description || l.label || '';
       const display = desc ? (cat ? `${cat}: ${desc}` : desc) : (cat || 'Charge');
-      deductionRows += `<tr><td>${display}</td><td style="text-align: right; font-weight: 600;">KES ${KESNum(l.amount)}</td></tr>`;
+      deductionRows += `<tr><td>${display}${voided ? ' <em style="color:#b91c1c;">(VOID — exit cancelled)</em>' : ''}</td><td style="text-align: right; font-weight: 600;${voided ? ' text-decoration: line-through; color:#6b7280;' : ''}">KES ${KESNum(l.amount)}</td></tr>`;
     }
   }
+
+  // CANCEL EXIT / REINSTATE TENANCY: the settlement (final rent + all exit
+  // deductions) is nullified — the document stays as the preserved record of
+  // a cancelled exit and is marked VOID.
+  const voidBox = voided
+    ? `<div class="reason-box" style="border-color:#b91c1c;background:#fef2f2;color:#7f1d1d;"><strong>⛔ EXIT CANCELLED — SETTLEMENT VOID</strong><br>The tenant withdrew the exit and the tenancy was reinstated${invoice.exit_cancelled_reason ? ` (${invoice.exit_cancelled_reason})` : ''}. All exit deductions and the final rent charged above are <strong>NULLIFIED</strong> and will not be charged. The original deposit has been restored in full.</div>`
+    : '';
 
   return renderTemplate('exit_invoice.html', {
     date: formatDate(new Date(), { monthFull: true }),
     exit_number: invoice.exit_number || '',
     status: invoice.status || 'Draft',
-    status_label: invoice.status === 'Finalized' ? 'FINALIZED' : 'DRAFT',
+    status_label: voided ? 'CANCELLED / VOID' : invoice.status === 'Finalized' ? 'FINALIZED' : 'DRAFT',
     tenant_name: invoice.tenant_name || tenant.name || '',
     unit_label: invoice.unit_label || tenant.unit_label || tenant.tenant_code || '',
     property_name: invoice.property_name || tenant.property_name || '',
@@ -824,9 +900,9 @@ function buildExitInvoiceHtml(invoice, tenant = {}) {
     phone_number: tenant.phone_number || '—',
     move_in_date: tenant.move_in_date ? formatDate(tenant.move_in_date, { monthFull: true }) : '—',
     move_out_date: invoice.move_out_date ? formatDate(invoice.move_out_date, { monthFull: true }) : '—',
-    reason_box: invoice.reason
+    reason_box: voidBox + (invoice.reason
       ? `<div class="reason-box"><strong>Exit Reason:</strong> ${invoice.reason}</div>`
-      : '',
+      : ''),
     decision_box: decisionHtml,
     refundable_rows: refundableRows,
     refundable_total: KESNum(refundableAmount),
@@ -855,7 +931,10 @@ async function generateAndStoreExitInvoice(id, actor) {
       unitCode: invoice.unit_label || tenant.unit_label || invoice.tenant_code,
     });
     ensureDir();
-    const html = buildExitInvoiceHtml(invoice, tenant);
+    // The ORIGINAL deposit payment identity travels onto the settlement
+    // document (linked to the tenant, never to a unit).
+    const depositPayment = await store.getDepositPaymentFor(invoice.tenant_code).catch(() => null);
+    const html = buildExitInvoiceHtml(invoice, tenant, depositPayment);
     const pdfPath = await generatePdfToFile(html, DOCUMENTS_DIR, filename);
 
     const doc = await store.createDocument({
@@ -1135,24 +1214,26 @@ function buildEnhancedMonthlyReportHtml(data, f, meta = {}) {
       + `<td>${esc(u.telephone || '')}</td>`
       + `<td class="num">${fmt(u.deposit)}</td>`
       + `<td class="num">${fmt(u.water)}</td>`
+      + `<td class="num">${fmt(u.garbage)}</td>`
       + `<td class="num">${fmt(u.penalty)}</td>`
       + `<td class="num">${fmt(u.monthly_rent)}</td>`
       + `<td class="num">${fmt(u.balance_bf)}</td>`
       + `<td class="num">${fmt(u.rent_due)}</td>`
       + `<td class="num">${fmt(u.rent_paid)}</td>`
-      + `<td>${esc(u.receipt_no || '')}</td>`
-      + `<td>${esc(u.transaction_ref || '')}</td>`
-      + `<td>${esc(u.payment_date || '')}</td>`
+      + `<td>${esc(u.receipt_no || '').replace(/\n/g, '<br>')}</td>`
+      + `<td>${esc(u.transaction_ref || '').replace(/\n/g, '<br>')}</td>`
+      + `<td>${esc(u.payment_date || '').replace(/\n/g, '<br>')}</td>`
       + `<td class="num">${fmt(u.balance)}</td>`
       + `<td>${statusCell(u.status)}</td>`
       + `</tr>`;
-  }).join('') || '<tr><td colspan="15" class="empty-note">No unit records for this period.</td></tr>';
+  }).join('') || '<tr><td colspan="16" class="empty-note">No unit records for this period.</td></tr>';
 
   const sum = (key) => (data.units || []).reduce((s, u) => s + Number(u[key] || 0), 0);
   const unitsTotals = `<tr class="totals">`
     + `<td colspan="3">TOTALS (${(data.units || []).length} units)</td>`
     + `<td class="num">${fmt(sum('deposit'))}</td>`
     + `<td class="num">${fmt(sum('water'))}</td>`
+    + `<td class="num">${fmt(sum('garbage'))}</td>`
     + `<td class="num">${fmt(sum('penalty'))}</td>`
     + `<td class="num">${fmt(sum('monthly_rent'))}</td>`
     + `<td class="num">${fmt(sum('balance_bf'))}</td>`
@@ -2447,6 +2528,12 @@ function buildDepositReinstatementHtml(inst, tenantNow, exitInv) {
   return renderTemplate('deposit_reinstatement.html', {
     receipt_no: `REINST-${inst.id}`,
     date: fmtDate(inst.reinstated_at),
+    // FULL DEPOSIT RESTORATION breakdown (the deposit balance after an exit
+    // cancellation is ALWAYS the full original deposit — exit deductions are
+    // voided, never deducted again).
+    restoration_original_deposit: `KES ${fmt(inst.deposit_restored)}`,
+    restoration_deductions_voided: `KES ${fmt(Math.max(0, Number(inst.deposit_restored || 0) - Number(inst.refundable_amount || 0)))}`,
+    restoration_deposit_after: `KES ${fmt(Number(tenantNow?.deposit_paid || inst.deposit_restored || 0))}`,
     tenant_name: tenantNow?.name || inst.original_tenant_name || '',
     original_tenant_code: inst.original_tenant_code,
     current_tenant_code: tenantNow?.tenant_code || '—',
@@ -2500,6 +2587,100 @@ async function generateAndStoreDepositReinstatement(inst, tenantNow, exitInv) {
     return doc;
   } catch (err) {
     console.error('[Documents] Deposit reinstatement receipt failed:', err.message);
+    return null;
+  }
+}
+
+// ─── Deposit Refund Utilization receipt (internal allocation — NOT cash) ────
+function buildDepositRefundUtilizationHtml(rec, ownerTenant, destTenant, refund) {
+  const fmt = (v) => Number(v || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const fmtDate = (d) => {
+    if (!d) return '—';
+    const dt = d instanceof Date ? d : new Date(d);
+    if (Number.isNaN(dt.getTime())) return String(d).slice(0, 10);
+    return dt.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
+  };
+  let breakdown = [];
+  try {
+    breakdown = typeof rec.allocation_breakdown === 'string'
+      ? JSON.parse(rec.allocation_breakdown) : (rec.allocation_breakdown || []);
+  } catch (_) { breakdown = []; }
+  const typeLabels = {
+    agreement: 'Agreement fee', arrears: 'Arrears', penalty: 'Penalty',
+    maintenance_charge: 'Maintenance', garbage: 'Garbage fee', other_charge: 'Other charge',
+    water: 'Water (flat)', water_invoice: 'Water invoice', rent: 'Current billing rent',
+    deposit: 'Deposit shortfall',
+  };
+  const allocationRows = breakdown.map((b) => `
+    <tr>
+      <td>${escDocText(typeLabels[b.charge_type] || b.charge_type || 'Charge')}</td>
+      <td>${escDocText(b.description || b.reference || '—')}${b.reference ? ` <em>(${escDocText(b.reference)})</em>` : ''}</td>
+      <td class="num">KES ${fmt(b.amount)}</td>
+    </tr>`).join('') || '<tr><td colspan="3">No allocation rows.</td></tr>';
+
+  const destBalanceAfter = Number(destTenant ? (destTenant.arrears || 0) : 0);
+  const balanceRows = `
+    <div class="alloc-row"><span>Original refundable amount</span><b>KES ${fmt(refund ? refund.refundable_amount : 0)}</b></div>
+    <div class="alloc-row"><span>Amount utilized (this receipt)</span><b>KES ${fmt(rec.amount_utilized)}</b></div>
+    <div class="alloc-row"><span>Remaining refundable balance</span><b>KES ${fmt(refund ? Math.max(0, Number(refund.refundable_amount || 0) - Number(refund.amount_refunded || 0) - Number(refund.amount_utilized || 0)) : 0)}</b></div>
+    <div class="alloc-row new"><span>Destination unit after allocation</span><b>${escDocText(rec.destination_unit || '—')} — remaining balance KES ${fmt(destBalanceAfter)}</b></div>`;
+
+  return renderTemplate('deposit_refund_utilization.html', {
+    logo_base64: '{{logo_base64}}',
+    utilization_ref: rec.utilization_ref,
+    utilization_date: fmtDate(rec.utilization_date),
+    amount_utilized: `KES ${fmt(rec.amount_utilized)}`,
+    destination_unit: escDocText(rec.destination_unit || '—'),
+    owner_name: escDocText(ownerTenant?.name || rec.original_tenant_code || ''),
+    owner_code: escDocText(rec.original_tenant_code || ''),
+    source_property: escDocText(ownerTenant?.property_name || rec.source_house_paybill || '—'),
+    source_unit: escDocText(rec.source_unit || '—'),
+    exit_number: escDocText(rec.exit_number || '—'),
+    original_refundable: `KES ${fmt(refund ? refund.refundable_amount : 0)}`,
+    original_deposit_reference: escDocText(rec.original_deposit_reference || '— (recorded on tenant account)'),
+    original_deposit_receipt: escDocText(rec.original_deposit_receipt || '—'),
+    original_deposit_date: rec.original_deposit_date ? fmtDate(rec.original_deposit_date) : '—',
+    dest_name: escDocText(destTenant?.name || rec.destination_tenant_code || ''),
+    dest_code: escDocText(rec.destination_tenant_code || ''),
+    dest_property: escDocText(destTenant?.property_name || rec.destination_house_paybill || '—'),
+    dest_unit: escDocText(rec.destination_unit || '—'),
+    allocation_rows: allocationRows,
+    balance_rows: balanceRows,
+    owner_authorization: escDocText(rec.owner_authorization || '—'),
+    approved_by: escDocText(rec.approved_by || '—'),
+    actor: escDocText(rec.approved_by || '—'),
+    GEHM_STAMP_LINE: '{{GEHM_STAMP_LINE}}',
+  });
+}
+
+async function generateAndStoreUtilizationReceipt(rec, ownerTenant, destTenant, refund, actor) {
+  try {
+    const html = buildDepositRefundUtilizationHtml(rec, ownerTenant, destTenant, refund);
+    const unit = String(rec.destination_unit || rec.destination_tenant_code || '').replace(/[^A-Za-z0-9_-]+/g, '') || 'unit';
+    const date = rec.utilization_date instanceof Date
+      ? `${rec.utilization_date.getFullYear()}-${String(rec.utilization_date.getMonth() + 1).padStart(2, '0')}-${String(rec.utilization_date.getDate()).padStart(2, '0')}`
+      : String(rec.utilization_date || '').slice(0, 10);
+    const filename = `DEPOSIT-REFUND-UTILIZATION-${rec.utilization_ref}-${unit}-${date}.pdf`;
+    ensureDir();
+    const pdfPath = await generatePdfToFile(html, DOCUMENTS_DIR, filename);
+    const doc = await store.createDocument({
+      doc_type: 'deposit_refund_utilization',
+      doc_number: rec.utilization_ref,
+      title: `Deposit Refund Utilization — ${destTenant?.name || rec.destination_tenant_code} (${unit})`,
+      filename,
+      file_path: pdfPath,
+      tenant_code: rec.destination_tenant_code,
+      house_paybill_number: rec.destination_house_paybill || null,
+      property_name: destTenant?.property_name || null,
+      unit_label: unit,
+      amount: Number(rec.amount_utilized || 0),
+      doc_date: date,
+      payment_id: null, // an internal utilization is NEVER a payment
+      reuse_invoice_doc: true,
+    });
+    return doc;
+  } catch (err) {
+    console.error('[Documents] Deposit refund utilization receipt failed:', err.message);
     return null;
   }
 }
@@ -2587,6 +2768,7 @@ module.exports = {
   escDocText,
   styleDocValue,
   buildReceiptHtml,
+  buildUtilizationSummaryHtml,
   generateAndStoreReceipt,
   generateResolutionReceipt,
   storeGeneratedPdf,
@@ -2623,6 +2805,8 @@ module.exports = {
   generateAndStoreRemittanceStatement,
   buildDepositReinstatementHtml,
   generateAndStoreDepositReinstatement,
+  buildDepositRefundUtilizationHtml,
+  generateAndStoreUtilizationReceipt,
   generateMonthlyFinancialReportPdf,
   buildWaterBillReportHtml,
   generateWaterBillReportPdf,

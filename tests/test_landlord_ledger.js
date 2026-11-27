@@ -158,8 +158,8 @@ async function main() {
     check(s.other_deductions === deductionsExpected, `1d. other approved deductions = ${deductionsExpected} (got ${s.other_deductions})`);
     check(s.net_payable_month === netExpected,
       `1e. net payable = ${netExpected} (spec: 93,000) (got ${s.net_payable_month})`);
-    check(s.remittance_day === 10 && s.next_agreed_date === '2026-11-10',
-      `1f. agreed day 10 + next due 2026-11-10 (today Oct 26) got ${s.next_agreed_date}`);
+    check(s.remittance_day === 10 && s.next_agreed_date === commission.nextAgreedDate(10),
+      `1f. agreed day 10 + next due ${commission.nextAgreedDate(10)} (next agreed day from today) got ${s.next_agreed_date}`);
 
     // ── 2. Commission side (existing calc) ─────────────────────────────────
     r = await call('POST', `/${ll.id}/properties/${HOUSE_A}/commission-invoice`, { billing_month: '2026-10' });

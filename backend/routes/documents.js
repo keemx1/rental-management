@@ -13,6 +13,8 @@ const DOC_TYPE_LABELS = {
   exit_invoice: 'Exit Invoice',
   report: 'Report',
   letter: 'Letter',
+  deposit_reinstatement: 'Deposit Reinstatement Receipt',
+  deposit_refund_utilization: 'Deposit Refund Utilization Receipt',
 };
 
 function getDocTypeLabel(docType) {

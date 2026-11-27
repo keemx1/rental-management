@@ -2204,6 +2204,393 @@ fee of KES 2,000; every other house pays KES 200 MONTHLY; Matangi Junction Shops
 
 ---
 
+### 73. Phase 1 — Deposit Refund Editing: amend finalized settlements (v93/v94)
+Management plan, Phase 1: authorized management can now EDIT a finalized deposit
+refund / exit settlement end-to-end — without recreating the exit process and
+without losing any existing information.
+
+- **EDIT on finalized settlements** (Deposit Refund detail → ✏ EDIT, and ✏ EDIT
+  in the Exit Invoice modal): reopens the existing settlement editor (rent
+  treatment + deductions) in an `EDITING` state. Management can switch
+  Full Month Rent ↔ Pro-rated / Overstayed Days ↔ Waive Rent, correct the
+  overstayed days, correct the rent amount (the pro-rated amount is now an
+  editable field — an explicit corrected amount always wins over the formula),
+  and add / edit / remove deduction lines. EDIT is admin-only (operators do
+  not see it and the endpoint returns 403).
+- **Automatic recalculation**: total deductions, total refundable deposit
+  (deposit + water — preserved), net refund / amount due, and the final
+  refundable amount all recompute live in the editor and on save. The
+  non-rent outstanding (arrears + penalties + garbage) is frozen at the
+  finalized figures so an amendment never absorbs unrelated account movements.
+- **Synchronization**: every save updates the linked final exit invoice AND
+  the deposit refund record in ONE database transaction (refundable, remaining,
+  due date, status resynced; exactly one refund row per exit invoice).
+- **Preservation**: tenant details, property and unit, deposit amounts, water,
+  payment references, already-refunded amounts, receipts and untouched
+  deduction lines round-trip exactly (asserted); exit number, Finalized status
+  and the finalized_at/by stamp stay put. A re-save with no changes changes
+  nothing.
+- **Audit trail**: every amendment writes an `audit_log` entry
+  (`exit_settlement_amended`) with the ORIGINAL figures, the AMENDED figures,
+  the reason, the date and the responsible user — surfaced in the Deposit
+  Refund detail under [AUDIT_TRAIL] Amendment history (original → amended).
+- **Confirmation required**: SAVE CHANGES opens a Confirm Amendment dialog
+  (figure-by-figure original vs amended table, changed rows highlighted,
+  mandatory reason) and the API refuses to save without `confirm: true`
+  (409 CONFIRMATION_REQUIRED) — nothing is written before CONFIRM.
+- **Duplicate prevention**: identical deduction lines are refused
+  (409 DUPLICATE_DEDUCTION); a refund transaction reference can never be
+  recorded twice (DUPLICATE_REFUND); zero-amount and over-limit refunds are
+  refused; amendments post NO journal entries, payments or receipts (money
+  invariant asserted). An amendment after a partial refund keeps the paid
+  amount + reference and recomputes only the remaining balance.
+- **All buttons tested**: EDIT / SAVE CHANGES / CANCEL / CONFIRM / VIEW DEPOSIT
+  REFUND / DOWNLOAD PDF verified live in the browser against the real app
+  (edit → confirm dialog → cancel changed nothing; download delivered the
+  PDF); SEND VIA WHATSAPP / BOTH verified end-to-end at the API level with the
+  delivery provider stubbed (never pressed on a real tenant).
+- **Guards kept intact**: drafts still edit via the normal flow, plain PUT on
+  a finalized invoice still refuses 409 EXIT_INVOICE_FINALIZED, deletion of
+  finalized invoices still refused — the amendment is the ONLY correction path.
+- `tests/test_deposit_refund_amendment.js` (77 assertions) covers all of the
+  above. Regression green: deposit-reinstatement 65, tenancy-history 50,
+  archive-history 41, preexit-inspection 56, financial-phase1 58.
+  Stamps → app `?v=93`, SW `?v=94`, cache `gutenberg-v95-irmanage`.
+
+---
+
+### 74. Phase 2 — Cancel Exit / Reinstate Tenancy (v95/v96)
+Management plan, Phase 2: a tenant who changes their mind can withdraw the
+exit and continue their tenancy — original deposit and transaction history
+intact. The option now lives in the **Tenant Exit module** (Exit Invoice
+screen → "↩ CANCEL EXIT / REINSTATE TENANCY", also on the Deposit Refund
+detail) and reuses the existing reinstatement flow — no new module.
+
+- **Refund eligibility (paid refunds never auto-reinstate)**: cancellation is
+  allowed ONLY while the deposit refund is unpaid — a disbursed or partially
+  disbursed refund is refused with the claw-back reason, eligibility hides the
+  action, and nothing changes (asserted).
+- **Both unit-availability scenarios**:
+  - **Original unit VACANT** → REINSTATE restores the tenant to the original
+    unit automatically (Active tenancy, profile refilled from the archive).
+  - **Original unit OCCUPIED** → management is prompted to SELECT UNIT (only
+    confirmed vacant units are offered — the occupant's unit is excluded);
+    same-unit reinstatement is refused 409 UNIT_OCCUPIED; CONFIRM reinstates
+    into the selected unit; the current occupant is NEVER touched. (The
+    existing Hold-Deposit option 2 stays available.)
+- **Deposit + deduction nullification**: the pending refund is cancelled
+  (`cancelled_reinstated`), the ORIGINAL FULL deposit is restored, and **ALL
+  exit deductions are nullified** — the exit settlement is stamped
+  `exit_cancelled_at` and is void from then on: excluded from the house
+  collection expected charges and the monthly report register, refused for
+  amendments (409 EXIT_CANCELLED), and the exit invoice PDF is marked
+  "⛔ EXIT CANCELLED — SETTLEMENT VOID" with every deduction line shown VOID.
+  The finalized invoice itself is preserved as the record of the cancelled
+  exit (figures, lines, status all intact).
+- **Transaction history preserved**: original deposit payment code, tenant ID,
+  receipts, M-Pesa references, payment history and tenancy records untouched;
+  the original payment row carries the origin snapshot + current allocation
+  (no new payment, no new reference).
+- **Real-data fix (found in the live walkthrough)**: 308 of 309 tenants have
+  NO deposit-typed payment row (deposits were imported onto the tenant
+  account), so the strict "original deposit payment" lookup refused every
+  real refund. The payment link is now OPTIONAL — linked when a genuine
+  deposit payment exists, never invented when it does not
+  (`deposit_reinstatements.original_payment_id` made nullable; audit records
+  `deposit_restored_from: tenant_account | original_payment`).
+- **No duplication**: one reinstatement per refund (DB-unique + 409
+  ALREADY_PROCESSED on retry), no duplicate tenancy agreements, deposit
+  payments or tenant records (asserted counts identical).
+- **Buttons**: CANCEL EXIT / REINSTATE / SELECT UNIT / CONFIRM / CANCEL all
+  wired and tested — the occupied-unit prompt, unit preview and CONFIRM
+  button verified live in the browser on a real record (walked to the final
+  CONFIRM and pressed CANCEL — production untouched). Also fixed the modal's
+  white-on-white record values (theme forces white modal panels).
+- `tests/test_cancel_exit_reinstate.js` (61 assertions) covers both unit
+  scenarios, the paid-refund refusal, deduction nullification across house
+  collection / monthly register / PDF / amendments, preservation,
+  dedup and every button. Regression green: deposit-reinstatement 65,
+  deposit-refund-amendment 77, house-collection 29, enhanced-monthly-report
+  84, tenancy-history 50, archive-history 41, preexit-inspection 56,
+  financial-phase1 58.
+  Stamps → app `?v=95`, SW `?v=96`, cache `gutenberg-v97-irmanage`.
+
+---
+
+### 75. Phase 3 — Full deposit restoration after exit cancellation (v96/v97)
+Management plan, Phase 3: once an exit and its pending refund are cancelled,
+the tenant's **FULL ORIGINAL DEPOSIT** is the active deposit balance — exit
+deductions never reduce it again. The management example is asserted exactly:
+deposit 50,000 · exit deductions 28,150 · **deposit after cancellation
+50,000, NOT 21,850** (and the same rule for 13,000 / 25,000 / any amount).
+
+- **All exit deductions NULL AND VOID** (req 1–2): every deduction line under
+  the cancelled settlement — repair, cleaning, penalty, other AND the rent
+  component — is marked `voided` (amount kept purely as history); the
+  settlement stays excluded from house collection, monthly register and
+  amendments, and the PDF/archive/dr-detail views strike the figures through
+  with "(VOID — exit cancelled)".
+- **No deduction retained against the restored deposit** (req 3–4): the
+  deposit-side record is rewritten at cancellation —
+  `deposit_restored_amount` = full original deposit, `deductions_voided_amount`
+  = what was withheld (50,000 / 28,150), `deductions_total` = 0,
+  `refundable_amount` = full restored deposit, `remaining_amount` = 0.
+  The original settlement figures are NOT deleted — they live on at
+  `exit_invoices` + the audit + the voided-amount figure.
+- **Payment + history preservation** (req 5–6): original transaction code,
+  receipt number and payment date preserved on the SAME payment row; no new
+  deposit payment, no duplicate transaction or deposit balance (asserted).
+- **System-wide synchronization** (req 7): tenant account deposit panel,
+  tenant profile, exit summary, Statement of Account, Deposit Refund module,
+  deposit restoration panel (new [FULL_DEPOSIT_RESTORATION] breakdown on the
+  Deposit Refund detail + the reinstatement receipt: "Original deposit paid /
+  Exit deductions entered — NULL & VOID / Deposit after cancellation"),
+  Financial Mgmt (obligations, reconciliation `deposit_liabilities`,
+  registers) all show the full restored deposit; history views (tenancy
+  history, archive) keep their figures but are labelled VOID with the
+  restored balance surfaced.
+- **Audit**: the `deposit_refund_cancelled_reinstated` entry now records the
+  REVERSAL — `{original_deposit_paid, exit_deductions_voided,
+  deposit_balance_after}` — alongside the cancellation.
+- **Safeguards** (req + IMPORTANT): restorations run only while the refund is
+  unpaid (paid/partial refunds refused — claw-back path), second cancellation
+  refused 409, and restorations post NO journal entries.
+- `tests/test_cancel_exit_reinstate.js` extended to 82 assertions (P0–P14:
+  the exact 50,000/28,150/50,000 example, the 13,000 & 25,000 rule, void
+  lines incl. rent, account/statement sync, receipt breakdown, reversal
+  audit, payment preservation, no financial transactions). Regression green:
+  deposit-reinstatement 65, deposit-refund-amendment 77, archive-history 41,
+  tenancy-history 50, preexit-inspection 56, financial-phase1 58,
+  house-collection 29.
+  Stamps → app `?v=96`, SW `?v=97`, cache `gutenberg-v98-irmanage`.
+
+---
+
+### 76. Phase 4 — Original deposit transaction code preservation (v97/v98)
+Management plan, Phase 4: the original deposit payment identity (transaction
+code, receipt number, payment date, amount) is permanently linked to the
+TENANT — it follows them across exit cancellations, deposit restorations and
+unit transfers, and is NEVER erased, replaced or regenerated. The management
+example is asserted end-to-end: unit A1 → B2, deposit 50,000, code
+TXN123456, exit + refund cancelled, full deposit restored — **B2 and the
+deposit ledger retain TXN123456**.
+
+- **Identity is immutable** (req 1–2, 6): the deposit payment row keeps its
+  original code/receipt/date/amount byte-for-byte through every event; the
+  reinstatement writes an ORIGIN snapshot once (COALESCE) and only the
+  ALLOCATION columns move on each transfer; no new deposit payment code is
+  ever minted (asserted after two successive transfers).
+- **Carried to any unit** (req 3, 5): allocation follows the tenant, not the
+  unit — the reassign path carries the code to the new unit, and a
+  hold → assign-unit path proves it survives TWO transfers. The new occupant
+  of the original unit can never inherit the code (each tenant sees only
+  their own deposit identity — asserted).
+- **Reference maintained across every listed surface** (req 4): Tenant
+  profile (new "Original deposit ref" line + payment history includes the
+  allocated deposit entry), deposit ledger / refund records (new "Original
+  deposit transaction" row + the restoration panel), payment history (row +
+  reinstatement link), account statement (data + PDF card), unit transfer
+  records (deposit_reinstatements keeps original_reference/receipt/date/
+  amount + the original payment link), exit invoices & settlement history
+  (the exit invoice PDF now prints the original deposit transaction
+  reference), and financial reports (the Deposits register now carries
+  receipt number + transaction code). Lookup is allocation-aware
+  (`getDepositPaymentFor`) so a moved tenant's identity is found under their
+  new code while sealed tenancy-binding rules stay intact.
+- **Recorded as separate linked events** (req 6): every transfer and
+  restoration is its own `deposit_reinstatements` + audit record pointing at
+  the ORIGINAL payment id — exactly one per cancelled refund.
+- **No duplicate deposit entries or codes** (req 7): unique transaction codes
+  across the trail, one restoration record per refund, no new rows.
+- Tenant-account deposits (the production default — no separate payment row)
+  display "Recorded on tenant account (no separate deposit payment)" instead
+  of inventing a reference.
+- `tests/test_cancel_exit_reinstate.js` extended to 110 assertions (T1–T18b:
+  the full A1→B2 transaction trail across all eight surfaces, two-transfer
+  carry-forward, identity immutability, no-leak checks, uniqueness).
+  Regression green: deposit-reinstatement 65, deposit-refund-amendment 77,
+  archive-history 41, tenancy-history 50, statement-period 55,
+  preexit-inspection 56, financial-phase1 58, house-collection 29,
+  enhanced-monthly-report 84.
+  Stamps → app `?v=97`, SW `?v=98`, cache `gutenberg-v99-irmanage`.
+
+---
+
+### 77. Phase 5 — Unit availability & tenant reassignment (v98/v99)
+Management plan, Phase 5: when a tenant cancels their exit, the system checks
+the original unit's occupancy and either restores them there (vacant) or has
+management SELECT + CONFIRM another available unit (occupied) — with the
+deposit and transaction history following without duplication or loss. Both
+scenarios tested end-to-end.
+
+- **Occupancy check + automatic restore** (req 1–2): eligibility reports the
+  original unit's state (VACANT / ORIGINAL_TENANT / OCCUPIED_BY_OTHER) and
+  the vacant case restores the tenancy to that exact unit automatically
+  (Phase 2 scenario, re-verified).
+- **Occupied → never assigned, pick another** (req 3): same-unit reinstatement
+  is refused while occupied; a NEW **"Available units across all properties"**
+  panel lists every vacant unit grouped by property (one click fills the
+  selection + preview + CONFIRM), alongside the existing property/unit
+  dropdowns. Management SELECT UNITs and CONFIRMs; only then is the
+  assignment updated.
+- **Genuinely vacant, unreserved, unassigned** (req 4): the availability list
+  and both assignment paths exclude occupied units AND units RESERVED in
+  future tenancies — verified at listing time AND re-verified under row locks
+  at assignment time (409/UNIT_NOT_VACANT).
+- **Preservation + history** (req 5–6): original ID, full deposit balance,
+  original deposit transaction code, payment history and tenancy records all
+  carry to the new unit; the previous AND new unit assignments are recorded
+  in the tenant's history (`deposit_reinstatements` + the new UI
+  unit-assignment panel showing "previous → new").
+- **Automatic occupancy update** (req 7): the new unit's row becomes Active
+  with the tenant's profile; the previous unit's occupant is never touched
+  (req 8) and their deposit/tenancy/payment records are untouched.
+- **No duplicate assignments or double occupancy** (req 9): an assigned unit
+  can never be re-assigned (UNIT_NOT_VACANT), one assignment per
+  reinstatement (NOT_ELIGIBLE on retry), and nothing is reinstated until a
+  valid unit is confirmed.
+- **Buttons** (req 10): SELECT UNIT / CONFIRM ASSIGNMENT / CANCEL all live —
+  including the previously missing **Assign Unit** flow for held deposits
+  (`api.drAssignUnit` had NO UI at all; now a [UNIT_ASSIGNMENT] panel on the
+  Deposit Refund detail drives it with SELECT UNIT → preview → CONFIRM
+  ASSIGNMENT → CANCEL). Verified live in the browser on real data (25
+  available units listed across properties, click-to-select preview, CONFIRM
+  reveal, CANCEL clean — production untouched).
+- `tests/test_cancel_exit_reinstate.js` extended to 143 assertions (U1–U15d:
+  availability listing across properties, occupied/reserved exclusions,
+  double-occupancy refusal, confirm-only-then-assign, held-deposit
+  assignment flow incl. refusals, history surfacing, buttons). Regression
+  green: deposit-reinstatement 65, deposit-refund-amendment 77,
+  archive-history 41, tenancy-history 50, statement-period 55,
+  preexit-inspection 56, financial-phase1 58, house-collection 29,
+  enhanced-monthly-report 84.
+  Stamps → app `?v=98`, SW `?v=99`, cache `gutenberg-v100-irmanage`.
+
+---
+
+### 77b. Phase 6 — Full functionality testing & verification (v101/v100)
+Complete verification of Phases 1–5: every button driven individually through
+the live UI on controlled sample records (created → exercised → verified at
+the DB → removed), all calculations re-checked, all 33 suites re-run.
+
+- **Battery (33 suites)**: ALL green — including every suite never run in
+  earlier phases (agreements-inbox, broadcast, dashboard, financial-integrity,
+  future-activation, global-search, landlord-*, message-*, notifications,
+  overpayment, payment-delivery, report-*, send-retry, transaction-truth,
+  water-*). One stale TEST fixed: `test_landlord_ledger` 1f hardcoded
+  "next due 2026-11-10 (today Oct 26)" — the library correctly returns the
+  next agreed day from the real date; the assertion now compares against
+  `commission.nextAgreedDate(10)` (date-agnostic).
+- **Live UI button walkthrough (sample records ZZQT-*, house 999974)**:
+  Edit · Save Changes (+ Confirm dialog with original→amended diff, and
+  Cancel proven to write nothing) · Add/Remove Deduction (+ live recalc on
+  every keystroke) · Save Draft · Finalize · Mark Vacant · Cancel Exit /
+  Reinstate Tenancy (both scenarios: vacant → REINSTATE restores the original
+  unit; occupied → availability list → SELECT UNIT → CONFIRM moves the
+  tenant, occupant untouched) · Hold deposit → Assign Unit (SELECT UNIT /
+  CANCEL / CONFIRM ASSIGNMENT all exercised) · View Deposit Refund ·
+  Download PDF · Send via WhatsApp · Both. Calculations verified live:
+  full month 30,000 · pro-rated 5d = 5,000 · corrected amount 4,500 ·
+  waived 0 · deductions 32,000/32,500/30,000 through add/edit/remove.
+- **DB verification of the whole trail**: 3 deposit payments with 3 unique
+  codes (TXNQA1/2/3123) intact end-to-end; origin → allocation per transfer
+  (QA1→QB9, QA2→QA2, QA3→QC9); full deposits restored (50,000/13,000/
+  25,000); deductions voided exactly (11,200/5,000/12,400); refund rows
+  `cancelled_reinstated` with remaining 0; 3 reinstatement records + audit
+  (amended / cancelled_reinstated / unit_assigned); occupants untouched.
+- **4 defects discovered and FIXED** (buttons that looked right but failed):
+  1. **Exit Invoice shortcut race** — `btn-td-exit-invoice` fired before the
+     tenant cache loaded; `loadInvoicesCenter`'s panel reset then hid the exit
+     panel → the button silently did nothing. Now awaits the load.
+  2. **New exit drafts inherited the previous session's rent treatment** —
+     a fresh settlement now resets to Full Month defaults.
+  3. **CONFIRM ASSIGNMENT called a non-existent API method**
+     (`api.drAssignUnit` vs `api.drAssignHeldUnit`) — the button threw
+     instead of assigning. Fixed + suite now asserts the real method
+     (`U15e`) so visibility can never mask breakage again.
+  4. **Deposit holding profiles were offered as assignable "units"** —
+     assigning one would delete the holding row (tenant loss). Holding
+     profiles are now excluded from the availability lists + a guard in
+     `assignHeldUnit`.
+- **Outstanding (documented, not defects)**: (a) a manually corrected
+  pro-rated rent amount remains authoritative until re-typed — deliberate
+  ("correct rent amounts"), and the Confirm dialog always displays the exact
+  figure that will save; (b) real-tenant WhatsApp delivery was not exercised
+  live (walkthrough used a fake number — one attempt rejected it, one
+  delivered; the successful-delivery path is covered by stubbed-provider
+  suites); (c) the SPA re-registers `{once:true}` dashboard handlers per
+  render — rapid re-navigation can fire a stale closure (pre-existing app
+  pattern outside these modules; worked around during testing).
+- Suites after all fixes: cancel-exit-reinstate 144, deposit-reinstatement 65,
+  deposit-refund-amendment 77, landlord-ledger 33, future-activation 44,
+  unit-integrity 20, statement-period 55.
+  Stamps → app `?v=101`, SW `?v=100`, cache `gutenberg-v101-irmanage`.
+
+---
+
+### 78. System enhancement — Deposit Refund Utilization on another unit (v102/v101)
+New separate financial function **APPLY REFUND TO ANOTHER UNIT**: an
+authorized, management-approved allocation of a finalized deposit refund's
+available balance to charges on ANY unit in the system (destination is never
+restricted to the refund owner's units). Integrated as a separate function —
+payment allocation, ordinary payment processing, exit processing, refund
+calculations, tenant records and reconciliation workflows untouched (all
+regression suites green).
+
+- **Any destination unit** (req 1): the picker lists every unit in the
+  system with its registered tenant; charges displayed per destination
+  (property, unit, registered tenant, arrears, current billing charges,
+  other approved charges); ONE or MULTIPLE units per approval.
+- **Authorization + approval** (req 2): the original refund owner's
+  authorization is required (captured on every record) and only management
+  (admin) can process — operators get 403.
+- **Existing payment allocation rules, exactly** (req 4): agreement →
+  arrears → penalties → maintenance → garbage → other → water (flat +
+  metered invoices) → current billing cycle rent → deposit shortfall;
+  invoices flip to Paid on full settlement. Never duplicate payments, never
+  artificial advances — an allocation above actual outstanding charges is
+  refused.
+- **Pre-approval display** (req 5): original refundable amount, amount
+  utilized, allocation PER CHARGE, destination unit, remaining destination
+  balance, remaining refundable balance — with both safety limits enforced
+  (above the refund → 409/400 ABOVE_AVAILABLE_REFUND; above the charges →
+  ABOVE_OUTSTANDING).
+- **Internal transaction record** (req 6): each utilization gets a unique
+  reference (`GEHPM-DRU-YYYYMM-NNNNNN`) recorded as DEPOSIT REFUND
+  UTILIZATION capturing owner, source unit, destination unit, receiving
+  tenant, original exit invoice reference, amount, allocation breakdown,
+  utilization date and approval details (+ audit entry per record).
+- **Never cash** (req 7): the original M-Pesa/bank deposit reference,
+  receipt and payment date are preserved SEPARATELY on the record from the
+  internal reference/utilization date; no payments row is created (asserted).
+- **Destination updated** (req 8): Payment History shows the utilization
+  with its own reference + receipt (deletion-protected), balances and
+  invoices settle per the approved allocation, and the tenant statement
+  carries the entry.
+- **Official receipt** (req 9): downloadable PDF in the receiving tenant's
+  name (amount utilized, allocation breakdown, source/destination units,
+  internal reference, utilization date) registered in Documents + recorded
+  in the tenant's Payment History.
+- **Everything preserved** (req 10): the finalized exit invoice, deductions,
+  refund calculation and tenant records are untouched; `deposit_refunds`
+  tracks cumulative `amount_utilized` and the remaining balance stays
+  available for subsequent utilization OR refund (a cash refund beyond
+  `refundable − refunded − utilized` is refused).
+- `tests/test_deposit_refund_utilization.js` (49 assertions) covers all ten
+  requirements incl. the exact chain order, multi-unit batches, unique
+  references, the no-cash invariant and the guard messages. Live UI verified
+  (read-only): full source summary, destination charge display, the
+  no-artificial-advance guard, and the complete pre-approval table — then
+  CANCELLED (production untouched). Regression green across the touched
+  areas: deposit-refund-amendment 77, cancel-exit-reinstate 144,
+  deposit-reinstatement 65, statement-period 55, payment-delivery 27,
+  archive-history 41, tenancy-history 50, dashboard ✓, receipt-overpayment 18,
+  financial-phase1 58, house-collection 29, enhanced-monthly-report 84,
+  unit-integrity 20, landlord-ledger 33.
+  Stamps → app `?v=102`, SW `?v=101`, cache `gutenberg-v102-irmanage`.
+
+---
+
 ## Changelog index
 
 | # | Update | App version |
@@ -2280,3 +2667,11 @@ fee of KES 2,000; every other house pays KES 200 MONTHLY; Matangi Junction Shops
 | 70 | Unit sweep: EX004 last-month payment re-tagged to its own cycle (Nov rent due again: 30,400 due, 30,000 payment leaves rent arrears 400 - no phantom 29,600 overpayment) | data |
 | 71 | Unit sweep: SA3 garbage fee picked up again (200 arrear as expected) + global class fix (BH20) + GARBAGE_PAID_UNSUPPORTED validator check | backend+data |
 | 72 | Garbage fee configuration (2,000 one-time for Mariana/Blue House/Sunview/Cream House, 200 monthly elsewhere, none for Matangi) + one-time rollover semantics + message display rules | backend+data |
+| 73 | Phase 1 Deposit Refund Editing: EDIT finalized settlements (rent treatment / days / rent amount / deductions), auto-recalc + refund-record sync, original-vs-amended audit trail, confirmation dialog, duplicate prevention | v93/v94 |
+| 74 | Phase 2 Cancel Exit / Reinstate Tenancy: CANCEL EXIT in the exit module, both unit scenarios (vacant auto-restore / occupied SELECT UNIT), full deposit restored + ALL exit deductions nullified (void settlement), paid refunds refused, optional payment link for imported deposits | v95/v96 |
+| 75 | Phase 3 Full Deposit Restoration: deposit balance after exit cancellation = FULL original deposit (50,000 not 21,850), all exit deductions NULL & VOID (incl. rent), nothing retained against the restored deposit, restoration breakdown on receipt + deposit refund detail, reversal audited, system-wide sync | v96/v97 |
+| 76 | Phase 4 Deposit Transaction Code Preservation: original deposit code/receipt/date/amount permanently linked to the tenant (A1→B2 keeps TXN123456), origin-once + allocation-follows-tenant across two transfers, reference carried on all eight surfaces (profile, ledger, history, statement, transfer records, refund records, exit invoices, financial reports), no-leak + uniqueness guarantees | v97/v98 |
+| 77 | Phase 5 Unit Availability & Reassignment: occupancy auto-check (vacant→restore / occupied→select), available-units-across-all-properties panel (click-to-select), reserved+occupied units never assignable, one assignment per reinstatement (no double occupancy), unit history surfaced, missing Assign Unit UI (CONFIRM ASSIGNMENT) built for held deposits | v98/v99 |
+| 77b | Phase 6 Full Functionality Testing & Verification: all 33 suites green, every button driven live on sample records (both scenarios, all calculations), full DB trail verified, 4 defects found & fixed (exit-shortcut race, draft defaults inheritance, wrong API method in CONFIRM ASSIGNMENT, holding profiles offered as units) | v101/v100 |
+| 78 | Deposit Refund Utilization on another unit (APPLY REFUND TO ANOTHER UNIT): admin-approved internal allocation of a refund's balance to ANY unit (multi-unit, per-charge breakdown, owner authorization), unique GEHPM-DRU references + official receipts, original deposit references preserved, never cash, remaining balance stays usable | v102/v101 |
+| 79 | SECURITY DEPOSIT UTILISATION ACROSS ACTIVE TENANCIES: integrated USE DEPOSIT controls in both finalized-tenancy Deposit Refund panels; management-only full/partial settlement against ANY active tenancy; existing allocation chain + official GEHPM receipt pipeline with SECURITY DEPOSIT UTILIZATION layout, FULLY/PARTIALLY PAID, preserved original deposit identity; REFUNDED – VIA DEPOSIT UTILIZATION source record with date/reference and CLOSED – FULLY SETTLED / PARTIALLY SETTLED; countdown stops for settled amounts; true source/destination audit + history, duplicate prevention, corrected obligations/financial reports, non-cash reconciliation memo; confirm/save feedback and fractional Save Refund defects fixed | v103 |

@@ -177,8 +177,8 @@ async function monthlyReport(month) {
     `SELECT COALESCE(SUM(amount),0)::float8 AS n FROM payments WHERE status = 'Pending'`
   )).rows[0].n;
   const refundsDue = round2((await query(
-    `SELECT COALESCE(SUM(refundable_amount - COALESCE(amount_refunded,0)),0)::float8 AS n
-       FROM deposit_refunds WHERE refund_status IN ('pending','due_soon','due_today','overdue')`
+    `SELECT COALESCE(SUM(GREATEST(0, refundable_amount - COALESCE(amount_refunded,0) - COALESCE(amount_utilized,0))),0)::float8 AS n
+       FROM deposit_refunds WHERE refund_status IN ('pending','due_soon','due_today','overdue','partially_refunded')`
   )).rows[0].n);
 
   // ── F. Discrepancies (live flags, never altered) ───────────────────────

@@ -807,6 +807,9 @@
             <span>Deposit: <span id="td-deposit-label" class="text-cyan-400 font-bold">KES 0 / KES 0</span></span>
             <button type="button" id="td-deposit-toggle" class="px-2 py-0.5 rounded text-xs font-mono cursor-pointer border transition-all"></button>
           </div>
+          <div class="flex justify-between text-xs font-mono text-slate-400 mt-1" id="td-deposit-ref-row" style="display:none">
+            <span>Original deposit ref: <span id="td-deposit-ref" class="text-purple-300 font-bold">—</span></span>
+          </div>
           <div class="flex justify-between items-center text-xs font-mono text-slate-400 mt-1" id="td-garbage-row" style="display:none">
             <span>Garbage Fee: <span id="td-garbage-label" class="text-orange-400 font-bold"></span></span>
             <button type="button" id="td-garbage-toggle" class="px-2 py-0.5 rounded text-xs font-mono cursor-pointer border transition-all"></button>
@@ -1117,7 +1120,10 @@
               <span class="text-slate-400">Due: </span><span id="td-dr-due" class="text-amber-400">—</span>
               <span class="text-slate-400 ml-4">Countdown: </span><span id="td-dr-countdown" class="font-bold">—</span>
             </div>
-            <button type="button" id="btn-td-view-refund" class="qc-btn qc-btn-primary text-sm">View Refund</button>
+            <div class="flex gap-2">
+              <button type="button" id="btn-td-view-refund" class="qc-btn qc-btn-primary text-sm">View Refund</button>
+              <button type="button" id="btn-td-use-deposit" class="qc-btn hidden text-sm" style="border-color:#22d3ee;color:#22d3ee">USE DEPOSIT</button>
+            </div>
           </div>
         </div>
       </section>
@@ -5564,8 +5570,8 @@
             <input type="number" id="ei-pro-rated-days" class="cyber-input" min="1" max="31" value="1" />
           </div>
           <div>
-            <label class="form-label text-xs">Pro-rated Amount (KES)</label>
-            <input type="number" id="ei-pro-rated-amount" class="cyber-input" min="0" readonly />
+            <label class="form-label text-xs">Pro-rated Rent Amount (KES) — correctable</label>
+            <input type="number" id="ei-pro-rated-amount" class="cyber-input" min="0" />
           </div>
         </div>
         <div>
@@ -5645,6 +5651,14 @@
           <div class="flex justify-between"><span class="text-slate-400">Status</span><span id="ei-dr-status">—</span></div>
         </div>
         <button type="button" id="btn-ei-view-refund" class="qc-btn qc-btn-primary text-sm mt-3 w-full">View Deposit Refund</button>
+        <button type="button" id="btn-ei-use-deposit" class="qc-btn hidden text-sm mt-2 w-full" style="border-color:#22d3ee;color:#22d3ee">USE DEPOSIT</button>
+      </div>
+
+      <!-- Exit cancelled (Cancel Exit / Reinstate Tenancy) -->
+      <div id="ei-cancelled-note" class="hidden bg-rose-950/40 border border-rose-700 rounded p-3 mb-4 text-xs text-rose-200 leading-relaxed">
+        <strong>⛔ EXIT CANCELLED — SETTLEMENT VOID.</strong> The tenant withdrew the exit and the tenancy was reinstated.
+        All exit deductions and the final rent charged are <strong>nullified</strong> and will never be charged; the original deposit was restored in full.
+        This invoice is preserved as the record of the cancelled exit.
       </div>
 
       <div id="ei-actions-draft" class="flex flex-wrap gap-2 mb-2">
@@ -5655,9 +5669,11 @@
       </div>
       <div id="ei-actions-final" class="hidden flex flex-col gap-2">
         <div class="bg-emerald-950/40 border border-emerald-700 rounded p-3 text-xs text-emerald-200 leading-relaxed">
-          <strong>Finalized — permanent record.</strong> Tenant details and every figure on a finalized exit invoice stay unchanged forever. Download or send the PDF for your records.
+          <strong>Finalized settlement.</strong> Management can amend the settlement (rent treatment, overstayed days, deductions) — every amendment is confirmed first, recalculated automatically, synchronized with the deposit refund record and kept in the audit trail with the original figures. Tenant details, deposit amounts and payment references are always preserved.
         </div>
         <div class="flex flex-wrap gap-2">
+          <button type="button" id="btn-ei-edit" class="qc-btn flex-1" style="border-color:#22d3ee;color:#22d3ee">✏ EDIT</button>
+          <button type="button" id="btn-ei-cancel-exit" class="qc-btn flex-1" style="border-color:#f59e0b;color:#fbbf45">↩ CANCEL EXIT / REINSTATE TENANCY</button>
           <button type="button" id="btn-ei-download" class="qc-btn flex-1">⬇ Download PDF</button>
           <button type="button" id="btn-ei-send" class="qc-btn qc-btn-primary flex-1">📲 Send via WhatsApp</button>
           <button type="button" id="btn-ei-both" class="qc-btn qc-btn-secondary flex-1">Both</button>
@@ -5677,6 +5693,32 @@
           <button type="button" id="btn-ei-save-finalized" class="qc-btn qc-btn-primary flex-1">💾 Save Changes</button>
           <button type="button" id="btn-ei-cancel-edit" class="qc-btn flex-1">Cancel</button>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Amend Settlement — confirmation (original vs amended figures) -->
+  <div id="ei-amend-confirm-modal" class="hidden fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/80">
+    <div class="glass-panel p-6 w-full max-w-2xl max-h-[92vh] overflow-y-auto">
+      <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+        <h3 class="font-orbitron text-xl text-white">Confirm Amendment</h3>
+        <span class="sys-tag text-[10px] text-amber-300">[MANAGEMENT_CONFIRMATION]</span>
+      </div>
+      <p class="text-xs font-mono text-slate-400 mb-3">Review the original and amended figures below. Nothing is saved until you confirm. Tenant details, deposit amounts, payment references and receipts are preserved.</p>
+      <div class="overflow-x-auto mb-3">
+        <table class="data-grid w-full">
+          <thead><tr><th>Figure</th><th class="text-right">Original</th><th class="text-right">Amended</th></tr></thead>
+          <tbody id="ei-amend-summary"></tbody>
+        </table>
+      </div>
+      <div class="mb-3">
+        <label class="form-label">Reason for amendment *</label>
+        <textarea id="ei-amend-reason" rows="2" class="cyber-input" placeholder="e.g. Overstayed days were entered incorrectly — management corrected the pro-rated rent."></textarea>
+      </div>
+      <p id="ei-amend-status" class="hidden font-mono text-xs text-amber-300 mb-2"></p>
+      <div class="flex flex-wrap gap-2">
+        <button type="button" id="btn-ei-confirm-amend" class="qc-btn qc-btn-primary flex-1">✔ CONFIRM &amp; SAVE CHANGES</button>
+        <button type="button" id="btn-ei-cancel-amend" class="qc-btn flex-1">Cancel</button>
       </div>
     </div>
   </div>
@@ -5752,7 +5794,7 @@
         <div class="glass-panel p-4">
           <span class="sys-tag">[TENANT]</span>
           <div class="mt-2 space-y-1 font-mono text-sm">
-            <div class="flex justify-between"><span class="text-slate-400">Name</span><span id="dr-detail-tenant" class="text-white font-semibold">—</span></div>
+            <div class="flex justify-between"><span class="text-slate-400">Name</span><span id="dr-detail-tenant" class="font-semibold">—</span></div>
             <div class="flex justify-between"><span class="text-slate-400">Phone</span><span id="dr-detail-phone" class="text-slate-300">—</span></div>
             <div class="flex justify-between"><span class="text-slate-400">Property</span><span id="dr-detail-property" class="text-slate-300">—</span></div>
             <div class="flex justify-between"><span class="text-slate-400">Unit</span><span id="dr-detail-unit" class="text-purple-300">—</span></div>
@@ -5769,10 +5811,41 @@
         </div>
       </div>
 
+      <!-- Full deposit restoration (shown when the exit was cancelled) -->
+      <div id="dr-restoration-panel" class="hidden glass-panel p-4 mb-4" style="border-color:#059669;">
+        <span class="sys-tag" style="color:#047857;">[FULL_DEPOSIT_RESTORATION]</span>
+        <div class="mt-2 space-y-1 font-mono text-sm">
+          <div class="flex justify-between"><span class="text-slate-400">Original deposit paid</span><span id="dr-restore-original" class="font-semibold">KES 0</span></div>
+          <div class="flex justify-between"><span class="text-slate-400">Exit deductions entered — NULL &amp; VOID</span><span id="dr-restore-voided" class="font-semibold" style="color:#b91c1c;">KES 0</span></div>
+          <div class="flex justify-between border-t border-slate-300 pt-1"><span class="text-slate-400">Deposit after cancellation</span><span id="dr-restore-after" class="font-bold" style="color:#047857;">KES 0</span></div>
+        </div>
+      </div>
+
+      <!-- Unit assignment: transfer history + Assign Unit for held deposits -->
+      <div id="dr-unit-assign-panel" class="hidden glass-panel p-4 mb-4">
+        <span class="sys-tag">[UNIT_ASSIGNMENT]</span>
+        <div id="dr-unit-history" class="mt-2 text-xs font-mono text-slate-300"></div>
+        <div id="dr-assign-controls" class="hidden mt-3 space-y-2">
+          <div class="flex flex-wrap gap-3">
+            <div class="flex-1 min-w-[160px]"><label class="form-label">Property</label>
+              <select id="dr-assign-house" class="cyber-input"><option value="">Select property…</option></select></div>
+            <div class="flex-1 min-w-[140px]"><label class="form-label">SELECT UNIT *</label>
+              <select id="dr-assign-unit" class="cyber-input"><option value="">Select unit…</option></select></div>
+          </div>
+          <div id="dr-assign-details" class="hidden text-xs font-mono text-slate-300 bg-slate-900/60 rounded p-2"></div>
+          <div class="flex gap-2">
+            <button type="button" id="btn-dr-assign-select" class="qc-btn flex-1">SELECT UNIT</button>
+            <button type="button" id="btn-dr-assign-cancel" class="qc-btn flex-1">✕ CANCEL</button>
+          </div>
+          <button type="button" id="btn-dr-assign-confirm" class="qc-btn qc-btn-primary w-full hidden">✔ CONFIRM ASSIGNMENT</button>
+        </div>
+      </div>
+
       <!-- Financial Breakdown -->
       <div class="glass-panel p-4 mb-4">
         <span class="sys-tag">[FINANCIAL_BREAKDOWN]</span>
         <div class="mt-2 space-y-1 font-mono text-sm">
+          <div class="flex justify-between"><span class="text-slate-400">Original deposit transaction</span><span id="dr-detail-dep-ref" class="font-semibold">—</span></div>
           <div class="flex justify-between"><span class="text-slate-400">Deposit Paid</span><span id="dr-detail-deposit-paid" class="text-cyan-400 font-bold">KES 0</span></div>
           <div class="flex justify-between"><span class="text-slate-400">Deposit Applied to Rent</span><span id="dr-detail-dep-rent" class="text-rose-400">KES 0</span></div>
           <div class="flex justify-between"><span class="text-slate-400">Deposit Applied to Deductions</span><span id="dr-detail-dep-ded" class="text-rose-400">KES 0</span></div>
@@ -5810,9 +5883,24 @@
         </div>
       </div>
 
+      <!-- Amendment history (audit trail of settlement corrections) -->
+      <div class="glass-panel p-4 mb-4">
+        <details id="dr-amendments-details">
+          <summary class="cursor-pointer text-sm text-slate-300 select-none">
+            <span class="sys-tag">[AUDIT_TRAIL]</span> Amendment history — original vs amended figures
+          </summary>
+          <div id="dr-amendments-list" class="mt-3 space-y-2 font-mono text-xs">
+            <p class="text-slate-500">No amendments recorded. This settlement stands as finalized.</p>
+          </div>
+        </details>
+      </div>
+
       <!-- Actions -->
       <div id="dr-detail-actions" class="flex flex-wrap gap-2">
-        <button type="button" id="btn-dr-cancel-reinstate" class="qc-btn hidden flex-1" style="border-color:#f59e0b;color:#fbbf45">↩ Cancel Refund / Reinstate Deposit</button>
+        <button type="button" id="btn-dr-apply-refund" class="qc-btn hidden flex-1" style="border-color:#22d3ee;color:#22d3ee">💸 APPLY REFUND TO ANOTHER UNIT</button>
+        <button type="button" id="btn-dr-use-deposit" class="qc-btn hidden flex-1" style="border-color:#22d3ee;color:#22d3ee">USE DEPOSIT</button>
+        <button type="button" id="btn-dr-edit-settlement" class="qc-btn flex-1" style="border-color:#22d3ee;color:#22d3ee">✏ EDIT</button>
+        <button type="button" id="btn-dr-cancel-reinstate" class="qc-btn hidden flex-1" style="border-color:#f59e0b;color:#fbbf45">↩ CANCEL EXIT / REINSTATE TENANCY</button>
         <button type="button" id="btn-dr-view-exit-invoice" class="qc-btn flex-1">📄 View Exit Invoice</button>
         <button type="button" id="btn-dr-record-refund" class="qc-btn qc-btn-primary flex-1">💰 Record Refund</button>
       </div>
@@ -5822,8 +5910,8 @@
   <!-- Cancel Refund / Reinstate Deposit confirmation -->
   <div id="dr-reinstate-modal" class="hidden fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80">
     <div class="glass-panel p-6 w-full max-w-2xl max-h-[92vh] overflow-y-auto">
-      <h3 class="font-orbitron text-xl text-white mb-1">Cancel Refund / Reinstate Deposit</h3>
-      <p class="text-xs font-mono text-slate-400 mb-3">Review the original records below, then choose how to proceed. The original exit invoice and payment history are preserved.</p>
+      <h3 class="font-orbitron text-xl text-white mb-1">CANCEL EXIT / REINSTATE TENANCY</h3>
+      <p class="text-xs font-mono text-slate-400 mb-3">Review the original records below, then choose how to proceed. The original exit invoice and payment history are preserved; the exit deductions are nullified and the full deposit is restored.</p>
 
       <div class="glass-panel p-4 mb-3">
         <span class="sys-tag">[ORIGINAL_RECORDS]</span>
@@ -5838,7 +5926,7 @@
       <!-- Scenario A/B: original unit available -->
       <div id="ri-zone-original" class="hidden mb-3 bg-emerald-950/40 border border-emerald-700 rounded-lg p-3">
         <div class="text-xs text-emerald-300 font-mono mb-2" id="ri-zone-original-note">Original unit is available for the original tenant.</div>
-        <button type="button" id="btn-ri-same" class="qc-btn qc-btn-primary w-full">Reinstate Tenancy in the Original Unit</button>
+        <button type="button" id="btn-ri-same" class="qc-btn qc-btn-primary w-full">✓ REINSTATE — Original Unit</button>
       </div>
 
       <!-- Scenario C: unit occupied by someone else -->
@@ -5846,15 +5934,20 @@
         <div class="text-xs font-mono text-rose-300 bg-rose-950/40 border border-rose-700 rounded-lg p-3" id="ri-zone-other-note"></div>
 
         <div class="border border-cyan-700 rounded-lg p-3 bg-cyan-950/30">
-          <div class="text-xs font-bold text-cyan-300 uppercase mb-2">Option 1 — Reassign to another vacant unit</div>
+          <div class="text-xs font-bold text-cyan-300 uppercase mb-2">Option 1 — Select another available unit</div>
           <div class="flex flex-wrap gap-3 mb-2">
             <div class="flex-1 min-w-[180px]"><label class="form-label">Property</label>
               <select id="ri-house" class="cyber-input"><option value="">Select property…</option></select></div>
-            <div class="flex-1 min-w-[160px]"><label class="form-label">Vacant unit</label>
+            <div class="flex-1 min-w-[160px]"><label class="form-label">SELECT UNIT *</label>
               <select id="ri-unit" class="cyber-input"><option value="">Select unit…</option></select></div>
           </div>
           <div id="ri-unit-details" class="hidden text-xs font-mono text-slate-300 bg-slate-900/60 rounded p-2 mb-2"></div>
-          <button type="button" id="btn-ri-reassign" class="qc-btn qc-btn-primary w-full hidden">Confirm Reassignment &amp; Reinstate Deposit</button>
+          <button type="button" id="btn-ri-select-unit" class="qc-btn w-full mb-2">SELECT UNIT</button>
+          <button type="button" id="btn-ri-reassign" class="qc-btn qc-btn-primary w-full hidden">✔ CONFIRM — REINSTATE TENANCY IN SELECTED UNIT</button>
+          <div class="mt-2">
+            <p class="text-xs font-bold text-cyan-300 uppercase mb-1">Available units across all properties</p>
+            <div id="ri-available-units" class="max-h-40 overflow-y-auto text-xs font-mono space-y-1"></div>
+          </div>
         </div>
 
         <div class="border border-amber-700 rounded-lg p-3 bg-amber-950/20">
@@ -5865,7 +5958,52 @@
 
       <p id="ri-result" class="text-sm font-mono mt-2"></p>
       <div class="flex gap-2 mt-4">
-        <button type="button" id="btn-ri-close" class="qc-btn flex-1">Close</button>
+        <button type="button" id="btn-ri-close" class="qc-btn flex-1">✕ CANCEL</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- APPLY REFUND TO ANOTHER UNIT (deposit refund utilization) -->
+  <div id="dru-modal" class="hidden fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80">
+    <div class="glass-panel p-6 w-full max-w-4xl max-h-[92vh] overflow-y-auto">
+      <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+        <h3 id="dru-modal-title" class="font-orbitron text-xl text-white">APPLY REFUND TO ANOTHER UNIT</h3>
+        <button type="button" id="btn-dru-close" class="qc-btn text-sm">✕ Close</button>
+      </div>
+      <p id="dru-modal-note" class="text-xs font-mono text-slate-400 mb-3">Internal allocation of the deposit refund's available balance against another unit's outstanding charges — <b>NOT a cash, M-Pesa or bank payment</b>. Requires authorization from the original refund owner and management approval. Original deposit references and payment dates are preserved separately.</p>
+
+      <div class="glass-panel p-4 mb-3">
+        <span class="sys-tag">[SOURCE — ORIGINAL REFUND]</span>
+        <div id="dru-source" class="mt-2 grid grid-cols-2 md:grid-cols-4 gap-2 text-xs font-mono"></div>
+      </div>
+
+      <div class="glass-panel p-4 mb-3">
+        <div class="flex items-center justify-between">
+          <span class="sys-tag">[DESTINATION UNITS — ANY UNIT IN THE SYSTEM]</span>
+          <button type="button" id="btn-dru-add-row" class="qc-btn text-xs">+ ADD ANOTHER UNIT</button>
+        </div>
+        <div id="dru-rows" class="mt-3 space-y-3"></div>
+      </div>
+
+      <div class="mb-3">
+        <label id="dru-auth-label" class="form-label">Authorization from the original refund owner *</label>
+        <textarea id="dru-owner-auth" rows="2" class="cyber-input" placeholder="e.g. Owner confirmed in writing on 2026-11-22 — authorization ref AUTH-001"></textarea>
+      </div>
+      <div class="mb-3">
+        <label class="form-label">Notes (optional)</label>
+        <input id="dru-notes" class="cyber-input w-full" />
+      </div>
+
+      <div id="dru-quote" class="hidden glass-panel p-4 mb-3">
+        <span class="sys-tag">[PRE-APPROVAL SUMMARY]</span>
+        <div id="dru-quote-body" class="mt-2"></div>
+      </div>
+
+      <div class="flex flex-wrap gap-2">
+        <button type="button" id="btn-dru-preview" class="qc-btn flex-1">PREVIEW ALLOCATION</button>
+        <button type="button" id="btn-dru-apply" class="qc-btn qc-btn-primary flex-1 hidden">✔ CONFIRM &amp; APPLY</button>
+        <button type="button" id="btn-dru-use-deposit" class="qc-btn qc-btn-primary flex-1 hidden">✔ CONFIRM &amp; USE DEPOSIT</button>
+        <button type="button" id="btn-dru-cancel" class="qc-btn flex-1">CANCEL</button>
       </div>
     </div>
   </div>
@@ -5882,7 +6020,7 @@
         <input type="hidden" id="dr-record-id" />
         <div>
           <label class="form-label">Refund Amount (KES)</label>
-          <input type="number" id="dr-record-amount" class="cyber-input w-full" min="0" required />
+          <input type="number" id="dr-record-amount" class="cyber-input w-full" min="0.01" step="0.01" required />
         </div>
         <div>
           <label class="form-label">Payment Method</label>
@@ -6195,10 +6333,10 @@
     </div>
   </div>
 
-  <script type="module" src="/js/app.js?v=92"></script>
+  <script type="module" src="/js/app.js?v=103"></script>
   <script>
     if ('serviceWorker' in navigator) {
-      navigator.serviceWorker.register('/sw.js?v=93').catch(() => {});
+      navigator.serviceWorker.register('/sw.js?v=103').catch(() => {});
     }
     // Safety: never trap the user behind the splash — if the app module
     // hasn't revealed itself within 25s (hung request, slow device),

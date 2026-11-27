@@ -863,6 +863,22 @@ async function loadTenantDashboard(code) {
             }
           };
         }
+        // ORIGINAL deposit payment identity (transaction code / receipt / date)
+        // — follows the tenant across exit cancellations, restorations and
+        // unit transfers; never regenerated.
+        const depRefRow = document.getElementById('td-deposit-ref-row');
+        if (depRefRow) {
+          const dr = s.deposit_reference || null;
+          if (dr && (dr.code || dr.receipt_number)) {
+            depRefRow.style.display = '';
+            setText('td-deposit-ref', [dr.code ? `Txn ${dr.code}` : null,
+              dr.receipt_number ? `Receipt ${dr.receipt_number}` : null,
+              dr.payment_date ? `paid ${dr.payment_date}` : null].filter(Boolean).join(' · '));
+          } else {
+            depRefRow.style.display = '';
+            setText('td-deposit-ref', 'Recorded on tenant account (no separate deposit payment)');
+          }
+        }
       } else {
         depositRow.style.display = 'none';
       }
@@ -978,10 +994,10 @@ async function loadTenantDashboard(code) {
           <tr>
             <td class="font-mono text-xs text-cyan-400">${escapeHtml(p.receipt_number || '—')}</td>
             <td class="font-mono text-green-400">KES ${Number(p.amount).toLocaleString()}</td>
-            <td class="font-mono text-xs">${p.payment_mode ? `<span class="text-purple-400 text-[10px]">${escapeHtml(p.payment_mode)}</span> ` : ''}${escapeHtml(p.mpesa_reference || p.cheque_number || '—')}</td>
+            <td class="font-mono text-xs">${p.payment_type === 'deposit_refund_utilization' ? `<span class="text-amber-300 text-[10px] font-bold">DEPOSIT REFUND UTILIZATION</span> ` : ''}${p.payment_mode ? `<span class="text-purple-400 text-[10px]">${escapeHtml(p.payment_mode)}</span> ` : ''}${escapeHtml(p.mpesa_reference || p.cheque_number || '—')}</td>
             <td class="text-slate-400 text-xs">${p.payment_date ? new Date(p.payment_date).toLocaleDateString() : '—'}</td>
             <td>${statusBadge(p.status)}</td>
-            <td><div class="flex items-center gap-2">${p.status === 'Approved' ? `<button type="button" class="action-btn !py-1 !px-2 text-xs" data-td-view-receipt="${p.id}">Receipt</button><button type="button" class="action-btn !py-1 !px-2 text-xs" data-td-download-receipt="${p.id}">PDF</button>` : ''}<button type="button" class="action-btn action-btn-danger !py-1 !px-2 text-xs" data-td-delete-payment="${p.id}">Delete</button></div></td>
+            <td><div class="flex items-center gap-2">${p.status === 'Approved' ? `<button type="button" class="action-btn !py-1 !px-2 text-xs" data-td-view-receipt="${p.id}">Receipt</button><button type="button" class="action-btn !py-1 !px-2 text-xs" data-td-download-receipt="${p.id}">PDF</button>` : ''}${p.kind === 'deposit_refund_utilization' ? '' : `<button type="button" class="action-btn action-btn-danger !py-1 !px-2 text-xs" data-td-delete-payment="${p.id}">Delete</button>`}</div></td>
           </tr>`).join('');
       }
     }
@@ -1005,19 +1021,19 @@ async function loadTenantDashboard(code) {
       }
     }, { once: true });
     // Wire up Exit Invoice button — navigate to Invoice Command Center
-    document.getElementById('btn-td-exit-invoice')?.addEventListener('click', () => {
-      // Navigate to Invoice Center → Exit Invoice
+    document.getElementById('btn-td-exit-invoice')?.addEventListener('click', async () => {
+      // Navigate to Invoice Center → Exit Invoice. The tenant cache must be
+      // loaded BEFORE the selection resolves (and before the panel is shown —
+      // loadInvoicesCenter re-hides panels once done).
       setHash('invoices');
       showView('invoices');
-      // Load invoices center and then trigger exit invoice for this tenant
-      setTimeout(() => {
-        showInvoiceType('exit');
-        const search = document.getElementById('exit-tenant-search');
-        if (search) {
-          search.value = `${tenant.name} (${tenant.tenant_code})`;
-          search.dispatchEvent(new Event('change'));
-        }
-      }, 200);
+      try { await loadInvoicesCenter(); } catch (_) { /* keep going */ }
+      showInvoiceType('exit');
+      const search = document.getElementById('exit-tenant-search');
+      if (search) {
+        search.value = `${tenant.name} (${tenant.tenant_code})`;
+        search.dispatchEvent(new Event('change'));
+      }
     }, { once: true });
 
     // Deposit-to-Rent Authorization
@@ -1144,16 +1160,25 @@ async function loadTenantDepositRefund(tenantCode) {
     setTextEl('td-dr-deposit', formatKes(refund.deposit_paid));
     setTextEl('td-dr-deductions', formatKes(refund.deductions_total));
     setTextEl('td-dr-refundable', formatKes(refund.refundable_amount));
-    const statusMap = { pending: 'Pending', due_soon: 'Due Soon', due_today: 'Due Today', overdue: 'Overdue', refunded: 'Refunded', partially_refunded: 'Partially Refunded', no_refund_due: 'No Refund Due' };
+    const statusMap = { pending: 'Pending', due_soon: 'Due Soon', due_today: 'Due Today', overdue: 'Overdue', refunded: 'Refunded', partially_refunded: 'Partially Refunded', no_refund_due: 'No Refund Due', cancelled_reinstated: 'Cancelled / Reinstated — Deposit Restored in Full' };
     const statusEl = document.getElementById('td-dr-status');
     statusEl.textContent = statusMap[refund.refund_status] || refund.refund_status;
-    statusEl.className = 'font-bold ' + (refund.refund_status === 'refunded' ? 'text-green-400' : refund.refund_status === 'overdue' ? 'text-rose-400' : 'text-amber-400');
+    statusEl.className = 'font-bold ' + (refund.refund_status === 'refunded' ? 'text-green-400' : refund.refund_status === 'cancelled_reinstated' ? 'text-cyan-300' : refund.refund_status === 'overdue' ? 'text-rose-400' : 'text-amber-400');
     setTextEl('td-dr-due', fmtDate(refund.refund_due_date));
     setTextEl('td-dr-countdown', getDrCountdown(refund).replace(/<[^>]+>/g, ''));
     document.getElementById('btn-td-view-refund').onclick = () => {
       showView('deposit-refunds');
       setTimeout(() => openDrDetail(refund.id), 300);
     };
+    const tdUse = document.getElementById('btn-td-use-deposit');
+    if (tdUse) {
+      const available = Math.max(0, Number(refund.refundable_amount || 0) - Number(refund.amount_refunded || 0) - Number(refund.amount_utilized || 0));
+      tdUse.classList.toggle('hidden', !(isAdmin() && available > 0 && refund.refund_status !== 'cancelled_reinstated'));
+      tdUse.onclick = () => {
+        showView('deposit-refunds');
+        setTimeout(() => openDrDetail(refund.id, { openUseDeposit: true }), 300);
+      };
+    }
   } catch (_) { section.classList.add('hidden'); }
 }
 
@@ -2219,33 +2244,58 @@ function collectEiLines() {
   return lines;
 }
 
+// ---- Settlement recalculation (drafts AND finalized amendments) ----------
+// _eiArrears = the non-rent outstanding (arrears + penalties + garbage) frozen
+// for the invoice being shown — a rent-treatment correction must never absorb
+// unrelated account movements, and untouched figures must round-trip exactly.
+var _eiArrears = 0;
+var _eiRentBasis = 0;
+var _eiRentAmountSource = 'formula'; // 'stored' | 'formula' | 'manual'
+
+function refreshEiProRatedAmount() {
+  const field = document.getElementById('ei-pro-rated-amount');
+  if (!field) return;
+  if (window._eiRentAmountSource === 'manual') return; // corrected amount wins
+  const days = Number(document.getElementById('ei-pro-rated-days')?.value || 0);
+  field.value = Math.round((Number(_eiRentBasis || 0) / 30) * days);
+  window._eiRentAmountSource = 'formula';
+}
+
+function eiRentChargedNow() {
+  const treatment = document.querySelector('input[name="ei-rent-treatment"]:checked')?.value || 'full_month';
+  if (treatment === 'waived') return 0;
+  const days = Number(document.getElementById('ei-pro-rated-days')?.value || 0) || null;
+  const origTreatment = _lastEiInvoice ? (_lastEiInvoice.rent_treatment || 'full_month') : null;
+  const origDays = _lastEiInvoice && _lastEiInvoice.pro_rated_days != null ? Number(_lastEiInvoice.pro_rated_days) : null;
+  const unchanged = !!_lastEiInvoice && treatment === origTreatment && (treatment !== 'pro_rated' || days === origDays);
+  // Rent decision untouched → keep the finalized figure verbatim.
+  if (window._eiRentAmountSource === 'stored' && unchanged) {
+    return Math.max(0, Number(_lastEiInvoice.rent_charged_amount || 0));
+  }
+  if (treatment === 'pro_rated') {
+    return Math.max(0, Number(document.getElementById('ei-pro-rated-amount')?.value || 0));
+  }
+  return Math.max(0, Number(_eiRentBasis || 0));
+}
+
 function recalcEiTotals() {
   const lines = collectEiLines();
   const deductions = lines.reduce((s, l) => s + Number(l.amount || 0), 0);
   const depositPaid = Number(document.getElementById('ei-deposit-paid')?.textContent.replace(/[^0-9]/g, '') || 0);
   const waterCharges = Number(document.getElementById('ei-water-charges')?.textContent.replace(/[^0-9]/g, '') || 0);
-  const rentAmount = Number(document.getElementById('ei-rent')?.textContent.replace(/[^0-9]/g, '') || 0);
-  const arrears = Number(document.getElementById('ei-outstanding')?.textContent.replace(/[^0-9]/g, '') || 0);
+  const rentCharged = eiRentChargedNow();
+  const arrears = Number(_eiArrears || 0);
 
-  // Get rent treatment
-  const rentTreatment = document.querySelector('input[name="ei-rent-treatment"]:checked')?.value || 'full_month';
-  let rentCharged = rentAmount;
-  if (rentTreatment === 'pro_rated') {
-    const days = Number(document.getElementById('ei-pro-rated-days')?.value || 0);
-    rentCharged = Math.round((rentAmount / 30) * days);
-    const amtEl = document.getElementById('ei-pro-rated-amount');
-    if (amtEl) amtEl.value = rentCharged;
-  } else if (rentTreatment === 'waived') {
-    rentCharged = 0;
-  }
-
-  // 1. Refundable amount = deposit paid + water charges
+  // 1. Outstanding = frozen arrears/penalties/garbage + rent charged
+  const outstanding = arrears + rentCharged;
+  // 2. Refundable amount = deposit paid + water charges
   const refundableAmount = depositPaid + waterCharges;
-  // 2. Total deductions = outstanding (arrears + rent + penalties) + user deduction lines
-  const totalDeductions = arrears + rentCharged + deductions;
-  // 3. Net refund = refundable - deductions
+  // 3. Total deductions = outstanding + user deduction lines
+  const totalDeductions = outstanding + deductions;
+  // 4. Net refund = refundable - deductions (negative = amount due)
   const netRefund = refundableAmount - totalDeductions;
 
+  setTextEl('ei-outstanding', `KES ${outstanding.toLocaleString()}`);
   setTextEl('ei-total-refundable', `KES ${refundableAmount.toLocaleString()}`);
   setTextEl('ei-total-refundable-val', `KES ${refundableAmount.toLocaleString()}`);
   setTextEl('ei-total-deductions', `KES ${totalDeductions.toLocaleString()}`);
@@ -2258,27 +2308,38 @@ function renderEiActions(invoice) {
   const editActions = document.getElementById('ei-actions-editing');
   const addLineWrap = document.getElementById('ei-add-line');
   const finalized = invoice && invoice.status === 'Finalized';
-  // Finalized exit invoices are permanent records: the editing state no
-  // longer exists (the server refuses edits/deletes with 409 as well).
-  window._eiEditing = false;
+  // Editing state for a finalized settlement (management amendment). The
+  // server accepts these corrections only through the confirmed amend path.
+  const cancelled = !!(invoice && invoice.exit_cancelled_at);
+  const editing = finalized && !cancelled && window._eiEditing === true;
+  const locked = (finalized && !editing) || cancelled;
   if (draftActions) draftActions.classList.toggle('hidden', finalized);
-  if (finalActions) finalActions.classList.toggle('hidden', !finalized);
-  if (editActions) editActions.classList.add('hidden');
-  if (addLineWrap) addLineWrap.style.display = finalized ? 'none' : '';
-  // Disable form fields for finalized invoices
-  const fields = ['ei-move-out-date', 'ei-exit-reason', 'ei-pro-rated-days', 'ei-rent-treatment-reason', 'ei-settlement-reason'];
+  if (finalActions) finalActions.classList.toggle('hidden', !finalized || editing);
+  if (editActions) editActions.classList.toggle('hidden', !editing);
+  if (addLineWrap) addLineWrap.style.display = locked ? 'none' : '';
+  // Disable form fields unless we are editing
+  const fields = ['ei-move-out-date', 'ei-exit-reason', 'ei-pro-rated-days', 'ei-pro-rated-amount', 'ei-rent-treatment-reason', 'ei-settlement-reason'];
   fields.forEach(id => {
     const el = document.getElementById(id);
-    if (el) el.disabled = finalized;
+    if (el) el.disabled = locked;
   });
   document.querySelectorAll('input[name="ei-rent-treatment"], input[name="ei-deposit-treatment"]').forEach(r => {
-    r.disabled = finalized;
+    r.disabled = locked;
   });
+  // EDIT is a management-only action — and never on a cancelled (void) exit
+  const editBtn = document.getElementById('btn-ei-edit');
+  if (editBtn) editBtn.style.display = (isAdmin() && !cancelled) ? '' : 'none';
+  // CANCEL EXIT / REINSTATE TENANCY: management only, and once the exit is
+  // cancelled the option is done.
+  const cancelExitBtn = document.getElementById('btn-ei-cancel-exit');
+  if (cancelExitBtn) cancelExitBtn.style.display = (isAdmin() && !cancelled) ? '' : 'none';
+  const cancelledNote = document.getElementById('ei-cancelled-note');
+  if (cancelledNote) cancelledNote.classList.toggle('hidden', !cancelled);
   setTextEl('ei-number', invoice ? (invoice.exit_number || '—') : 'New Invoice');
   const badge = document.getElementById('ei-status-badge');
   if (badge) {
-    badge.textContent = finalized ? 'FINALIZED' : 'DRAFT';
-    badge.className = 'sys-tag text-[10px] ' + (finalized ? 'text-emerald-300' : 'text-amber-300');
+    badge.textContent = cancelled ? 'CANCELLED / VOID' : editing ? 'EDITING' : finalized ? 'FINALIZED' : 'DRAFT';
+    badge.className = 'sys-tag text-[10px] ' + (cancelled ? 'text-rose-300' : editing ? 'text-amber-300' : finalized ? 'text-emerald-300' : 'text-amber-300');
   }
 }
 
@@ -2293,14 +2354,24 @@ async function loadEiDepositRefundInfo(exitInvoiceId) {
     setTextEl('ei-dr-amount', formatKes(refund.refundable_amount));
     setTextEl('ei-dr-due', fmtDate(refund.refund_due_date));
     const statusEl = document.getElementById('ei-dr-status');
-    const statusMap = { pending: 'Pending', due_soon: 'Due Soon', due_today: 'Due Today', overdue: 'Overdue', refunded: 'Refunded', partially_refunded: 'Partially Refunded', no_refund_due: 'No Refund Due' };
+    const statusMap = { pending: 'Pending', due_soon: 'Due Soon', due_today: 'Due Today', overdue: 'Overdue', refunded: 'Refunded', partially_refunded: 'Partially Refunded', no_refund_due: 'No Refund Due', cancelled_reinstated: 'Cancelled / Reinstated' };
     statusEl.textContent = statusMap[refund.refund_status] || refund.refund_status;
-    statusEl.className = 'font-bold ' + (refund.refund_status === 'refunded' ? 'text-green-400' : refund.refund_status === 'overdue' ? 'text-rose-400' : refund.refund_status === 'no_refund_due' ? 'text-slate-500' : 'text-amber-400');
+    statusEl.className = 'font-bold ' + (refund.refund_status === 'refunded' ? 'text-green-400' : refund.refund_status === 'cancelled_reinstated' ? 'text-cyan-300' : refund.refund_status === 'overdue' ? 'text-rose-400' : refund.refund_status === 'no_refund_due' ? 'text-slate-500' : 'text-amber-400');
     document.getElementById('btn-ei-view-refund').onclick = () => {
       document.getElementById('exit-invoice-modal').classList.add('hidden');
       showView('deposit-refunds');
       setTimeout(() => openDrDetail(refund.id), 300);
     };
+    const eiUse = document.getElementById('btn-ei-use-deposit');
+    if (eiUse) {
+      const available = Math.max(0, Number(refund.refundable_amount || 0) - Number(refund.amount_refunded || 0) - Number(refund.amount_utilized || 0));
+      eiUse.classList.toggle('hidden', !(isAdmin() && available > 0 && refund.refund_status !== 'cancelled_reinstated'));
+      eiUse.onclick = () => {
+        document.getElementById('exit-invoice-modal').classList.add('hidden');
+        showView('deposit-refunds');
+        setTimeout(() => openDrDetail(refund.id, { openUseDeposit: true }), 300);
+      };
+    }
   } catch (_) { panel.classList.add('hidden'); }
 }
 
@@ -2309,6 +2380,45 @@ function setEiStatusMsg(msg) {
   if (!el) return;
   if (msg) { el.textContent = msg; el.classList.remove('hidden'); }
   else el.classList.add('hidden');
+}
+
+// The amendment confirmation sits ABOVE the exit-invoice modal. Errors must
+// be visible inside that overlay or a rejected save looks like a dead button.
+function setEiAmendStatus(msg, isError = false) {
+  const el = document.getElementById('ei-amend-status');
+  if (!el) return;
+  if (!msg) { el.textContent = ''; el.classList.add('hidden'); return; }
+  el.textContent = msg;
+  el.className = 'font-mono text-xs mb-2 ' + (isError ? 'text-rose-300' : 'text-amber-300');
+  el.classList.remove('hidden');
+}
+
+// ── CANCEL EXIT / REINSTATE TENANCY (Tenant Exit module) ────────────────────
+// Opens the existing reinstatement flow for this exit. Refused outright when
+// the deposit refund has already been paid (the eligibility reason is shown).
+async function openCancelExitFromEi() {
+  const id = document.getElementById('ei-id').value;
+  if (!id) return setEiStatusMsg('No exit invoice to cancel.');
+  if (!isAdmin()) return setEiStatusMsg('Only management (admin) can cancel an exit / reinstate a tenancy.');
+  try {
+    setEiStatusMsg('Checking refund eligibility…');
+    const { refunds } = await api.listDepositRefunds({ sort: 'newest' });
+    const refund = refunds.find(r => r.exit_invoice_id === Number(id));
+    if (!refund) {
+      setEiStatusMsg('No deposit refund record is linked to this exit invoice.');
+      return;
+    }
+    const el = await api.drEligibility(refund.id);
+    if (!el || !el.eligible) {
+      setEiStatusMsg('');
+      alert('CANCEL EXIT / REINSTATE TENANCY is not available.\n\n' + ((el && el.reason) || 'Not eligible.'));
+      return;
+    }
+    setEiStatusMsg('');
+    openDrReinstateModal(el);
+  } catch (err) {
+    setEiStatusMsg('Error: ' + (err.message || err));
+  }
 }
 
 async function openExitInvoiceModal(tenantCode, invoiceId = null, displayOverride = null) {
@@ -2363,6 +2473,10 @@ async function openExitInvoiceModal(tenantCode, invoiceId = null, displayOverrid
   setTextEl('ei-deposit-paid', `KES ${Number(depPaid || 0).toLocaleString()}`);
   setTextEl('ei-water-charges', `KES ${Number(waterCharges || 0).toLocaleString()}`);
   setTextEl('ei-rent', `KES ${Number(rent || 0).toLocaleString()}`);
+  _eiRentBasis = Number(rent || 0);
+  _eiArrears = existing
+    ? Math.max(0, Number(existing.outstanding_balance || 0) - Number(existing.rent_charged_amount || 0))
+    : (summary ? Number(summary.totals.arrears || 0) + Number(summary.totals.penalties || 0) + Number(summary.totals.garbage_fee || 0) : 0);
   setTextEl('ei-tenant-name', displayOverride
     ? (displayOverride.name || tenantCode)
     : (summary ? summary.tenant.name : tenantCode));
@@ -2373,26 +2487,21 @@ async function openExitInvoiceModal(tenantCode, invoiceId = null, displayOverrid
   if (existing) {
     _lastEiInvoice = existing;
     document.getElementById('ei-id').value = existing.id;
-    document.getElementById('ei-move-out-date').value = existing.move_out_date || '';
-    document.getElementById('ei-exit-reason').value = existing.reason || '';
-
-    // Restore management decisions from existing invoice
-    if (existing.rent_treatment) {
-      const rt = document.querySelector(`input[name="ei-rent-treatment"][value="${existing.rent_treatment}"]`);
-      if (rt) { rt.checked = true; rt.dispatchEvent(new Event('change')); }
-    }
-    if (existing.pro_rated_days) {
-      const prd = document.getElementById('ei-pro-rated-days');
-      if (prd) prd.value = existing.pro_rated_days;
-    }
-    if (existing.rent_treatment_reason) {
-      const rtr = document.getElementById('ei-rent-treatment-reason');
-      if (rtr) rtr.value = existing.rent_treatment_reason;
-    }
-    if (existing.settlement_decision_reason) {
-      const sdr = document.getElementById('ei-settlement-reason');
-      if (sdr) sdr.value = existing.settlement_decision_reason;
-    }
+    applyEiInvoiceToForm(existing);
+  } else {
+    // A NEW settlement always starts from the defaults — never inherit the
+    // previous session's rent-treatment decision.
+    const rtDefault = document.querySelector('input[name="ei-rent-treatment"][value="full_month"]');
+    if (rtDefault) rtDefault.checked = true;
+    const prd = document.getElementById('ei-pro-rated-days');
+    if (prd) prd.value = 1;
+    const rtr = document.getElementById('ei-rent-treatment-reason');
+    if (rtr) rtr.value = '';
+    const sdr = document.getElementById('ei-settlement-reason');
+    if (sdr) sdr.value = '';
+    document.getElementById('ei-pro-rated-row')?.classList.add('hidden');
+    window._eiRentAmountSource = 'formula';
+    refreshEiProRatedAmount();
   }
 
   renderEiActions(existing);
@@ -2404,6 +2513,27 @@ async function openExitInvoiceModal(tenantCode, invoiceId = null, displayOverrid
   } else {
     document.getElementById('ei-deposit-refund-info')?.classList.add('hidden');
   }
+}
+
+// Restore every settlement field from an invoice (used on open and on
+// Cancel-edit, so an abandoned amendment can never leave stale values).
+function applyEiInvoiceToForm(invoice) {
+  if (!invoice) return;
+  document.getElementById('ei-move-out-date').value = invoice.move_out_date || '';
+  document.getElementById('ei-exit-reason').value = invoice.reason || '';
+
+  // Management decisions
+  const rt = document.querySelector(`input[name="ei-rent-treatment"][value="${invoice.rent_treatment || 'full_month'}"]`);
+  if (rt) { rt.checked = true; rt.dispatchEvent(new Event('change')); }
+  const prd = document.getElementById('ei-pro-rated-days');
+  if (prd) prd.value = invoice.pro_rated_days != null ? invoice.pro_rated_days : 1;
+  const rtr = document.getElementById('ei-rent-treatment-reason');
+  if (rtr) rtr.value = invoice.rent_treatment_reason || '';
+  const sdr = document.getElementById('ei-settlement-reason');
+  if (sdr) sdr.value = invoice.settlement_decision_reason || '';
+  const amt = document.getElementById('ei-pro-rated-amount');
+  if (amt) amt.value = Number(invoice.rent_charged_amount || 0);
+  window._eiRentAmountSource = 'stored';
 }
 
 async function saveEiDraft() {
@@ -2420,13 +2550,8 @@ async function saveEiDraft() {
   const rentTreatmentReason = document.getElementById('ei-rent-treatment-reason')?.value.trim() || null;
   const settlementReason = document.getElementById('ei-settlement-reason')?.value.trim() || null;
 
-  // Compute rent charged
-  let rentCharged = rentAmount;
-  if (rentTreatment === 'pro_rated' && proRatedDays) {
-    rentCharged = Math.round((rentAmount / 30) * proRatedDays);
-  } else if (rentTreatment === 'waived') {
-    rentCharged = 0;
-  }
+  // Compute rent charged (explicit corrected amount wins — same rule as the server)
+  const rentCharged = eiRentChargedNow();
 
   const body = {
     tenant_code: tenantCode,
@@ -2554,66 +2679,175 @@ async function markVacantFromEi() {
 // ---- Exit Invoice: Edit / Save / Delete (Finalized) ------------------------
 
 function startEditFinalizedEi() {
-  window._eiEditing = true;
   const invoice = _lastEiInvoice;
-  if (!invoice) return;
+  if (!invoice || invoice.status !== 'Finalized') return;
+  if (invoice.exit_cancelled_at) {
+    setEiStatusMsg('This exit was cancelled (tenancy reinstated) — its settlement is void and cannot be amended.');
+    return;
+  }
+  if (!isAdmin()) {
+    setEiStatusMsg('Only management (admin) can amend a finalized settlement.');
+    return;
+  }
+  window._eiEditing = true;
   renderEiActions(invoice);
   renderEiLines(invoice.lines);
   recalcEiTotals();
-  setEiStatusMsg('Editing finalized invoice. Make changes and click Save.');
+  setEiStatusMsg('Amending finalized settlement. Correct the rent treatment / deductions, then click Save Changes — you will confirm before anything is saved.');
 }
 
 function cancelEditEi() {
   window._eiEditing = false;
   const invoice = _lastEiInvoice;
   if (!invoice) return;
+  applyEiInvoiceToForm(invoice);
   renderEiActions(invoice);
   renderEiLines(invoice.lines);
   recalcEiTotals();
   setEiStatusMsg('');
 }
 
-async function saveFinalizedEi() {
-  const id = document.getElementById('ei-id').value;
-  if (!id) return setEiStatusMsg('No exit invoice to save.');
+// Collect the amendment exactly as the settlement editor shows it.
+function collectEiAmendmentBody() {
   const lines = collectEiLines();
-  const rentAmount = Number(document.getElementById('ei-rent')?.textContent.replace(/[^0-9]/g, '') || 0);
   const rentTreatment = document.querySelector('input[name="ei-rent-treatment"]:checked')?.value || 'full_month';
-  const proRatedDays = rentTreatment === 'pro_rated' ? Number(document.getElementById('ei-pro-rated-days')?.value || 0) : null;
-  const rentTreatmentReason = document.getElementById('ei-rent-treatment-reason')?.value.trim() || null;
-  const settlementReason = document.getElementById('ei-settlement-reason')?.value.trim() || null;
-  let rentCharged = rentAmount;
-  if (rentTreatment === 'pro_rated' && proRatedDays) {
-    rentCharged = Math.round((rentAmount / 30) * proRatedDays);
-  } else if (rentTreatment === 'waived') {
-    rentCharged = 0;
-  }
-  const body = {
+  const proRatedDays = rentTreatment === 'pro_rated'
+    ? (Number(document.getElementById('ei-pro-rated-days')?.value || 0) || null)
+    : null;
+  return {
     lines,
     move_out_date: document.getElementById('ei-move-out-date').value || null,
     reason: document.getElementById('ei-exit-reason').value.trim() || null,
     rent_treatment: rentTreatment,
-    rent_charged_amount: rentCharged,
+    rent_charged_amount: eiRentChargedNow(),
     pro_rated_days: proRatedDays,
-    rent_treatment_reason: rentTreatmentReason,
-    settlement_decision_reason: settlementReason,
+    rent_treatment_reason: document.getElementById('ei-rent-treatment-reason')?.value.trim() || null,
+    settlement_decision_reason: document.getElementById('ei-settlement-reason')?.value.trim() || null,
   };
+}
+
+// Amended figures preview (mirrors the server recalculation).
+function computeEiAmendedFigures(body) {
+  const linesTotal = body.lines.reduce((s, l) => s + Number(l.amount || 0), 0);
+  const depositPaid = Number(document.getElementById('ei-deposit-paid')?.textContent.replace(/[^0-9]/g, '') || 0);
+  const waterCharges = Number(document.getElementById('ei-water-charges')?.textContent.replace(/[^0-9]/g, '') || 0);
+  const outstanding = Number(_eiArrears || 0) + Number(body.rent_charged_amount || 0);
+  const totalDeductions = outstanding + linesTotal;
+  const refundableAmount = depositPaid + waterCharges;
+  const netRefund = refundableAmount - totalDeductions;
+  return {
+    rent_treatment: body.rent_treatment,
+    pro_rated_days: body.pro_rated_days,
+    rent_charged: Number(body.rent_charged_amount || 0),
+    lines_count: body.lines.length,
+    lines_total: linesTotal,
+    outstanding,
+    total_deductions: totalDeductions,
+    refundable_amount: refundableAmount,
+    final_settlement: netRefund,
+    deposit_refund: Math.max(0, netRefund),
+  };
+}
+
+const EI_RENT_TREATMENT_LABELS = { full_month: 'Full Month Rent', pro_rated: 'Pro-rated / Overstayed Days', waived: 'Rent Waived' };
+
+function openEiAmendConfirm(body) {
+  const modal = document.getElementById('ei-amend-confirm-modal');
+  if (!modal) return;
+  const invoice = _lastEiInvoice || {};
+  const a = computeEiAmendedFigures(body);
+  const oLines = Array.isArray(invoice.lines) ? invoice.lines : [];
+  const oLinesTotal = oLines.reduce((s, l) => s + Number(l.amount || 0), 0);
+  const o = {
+    rent_treatment: EI_RENT_TREATMENT_LABELS[invoice.rent_treatment || 'full_month'] || invoice.rent_treatment || 'Full Month Rent',
+    pro_rated_days: invoice.pro_rated_days != null ? invoice.pro_rated_days : '—',
+    rent_charged: Number(invoice.rent_charged_amount || 0),
+    lines_count: oLines.length,
+    lines_total: oLinesTotal,
+    outstanding: Number(invoice.outstanding_balance || 0),
+    total_deductions: Math.round((Number(invoice.outstanding_balance || 0) + oLinesTotal) * 100) / 100,
+    refundable_amount: Number(invoice.deposit_paid || 0) + Number(invoice.water_charges || 0),
+    final_settlement: Number(invoice.final_settlement || 0),
+    deposit_refund: Number(invoice.deposit_refund || 0),
+  };
+  const n = {
+    ...a,
+    rent_treatment: EI_RENT_TREATMENT_LABELS[a.rent_treatment] || a.rent_treatment,
+    pro_rated_days: a.pro_rated_days != null ? a.pro_rated_days : '—',
+  };
+  const rows = [
+    ['Rent Treatment', o.rent_treatment, n.rent_treatment],
+    ['Overstayed Days', o.pro_rated_days, n.pro_rated_days],
+    ['Rent Charged', formatKes(o.rent_charged), formatKes(n.rent_charged)],
+    ['Deduction Lines', `${o.lines_count} (${formatKes(o.lines_total)})`, `${n.lines_count} (${formatKes(n.lines_total)})`],
+    ['Outstanding Balance', formatKes(o.outstanding), formatKes(n.outstanding)],
+    ['Total Deductions', formatKes(o.total_deductions), formatKes(n.total_deductions)],
+    ['Total Refundable', formatKes(o.refundable_amount), formatKes(n.refundable_amount)],
+    ['Net Refund / (Amount Due)', formatKes(o.final_settlement), formatKes(n.final_settlement)],
+    ['Final Refundable Amount', formatKes(o.deposit_refund), formatKes(n.deposit_refund)],
+  ];
+  const tbody = document.getElementById('ei-amend-summary');
+  if (tbody) {
+    tbody.innerHTML = rows.map(([label, ov, nv]) => {
+      const changed = String(ov) !== String(nv);
+      return `<tr class="${changed ? 'bg-amber-950/30' : ''}">
+        <td class="${changed ? 'text-amber-200' : 'text-slate-300'}">${label}${changed ? ' ✎' : ''}</td>
+        <td class="text-right font-mono text-slate-400">${ov}</td>
+        <td class="text-right font-mono ${changed ? 'text-cyan-300 font-bold' : 'text-slate-400'}">${nv}</td>
+      </tr>`;
+    }).join('');
+  }
+  const reasonEl = document.getElementById('ei-amend-reason');
+  if (reasonEl) reasonEl.value = '';
+  window._eiPendingAmend = { id: document.getElementById('ei-id').value, body };
+  setEiAmendStatus('');
+  modal.classList.remove('hidden');
+}
+
+async function confirmEiAmend() {
+  const pending = window._eiPendingAmend;
+  if (!pending || !pending.id) return;
+  const reason = (document.getElementById('ei-amend-reason')?.value || '').trim();
+  if (!reason) {
+    alert('Please enter the reason for this amendment (required for the audit trail).');
+    return;
+  }
+  const btn = document.getElementById('btn-ei-confirm-amend');
+  if (btn) btn.disabled = true;
   try {
-    setEiStatusMsg('Saving changes…');
-    const res = await api.updateExitInvoice(id, body);
+    setEiStatusMsg('Saving amendment…');
+    setEiAmendStatus('Saving amendment…');
+    const res = await api.amendExitInvoice(pending.id, { ...pending.body, reason, confirm: true });
     const updated = res.exit_invoice;
     _lastEiInvoice = updated;
     window._eiEditing = false;
+    window._eiPendingAmend = null;
+    document.getElementById('ei-amend-confirm-modal')?.classList.add('hidden');
+    setEiAmendStatus('');
     document.getElementById('ei-id').value = updated.id;
     setTextEl('ei-number', updated.exit_number);
+    applyEiInvoiceToForm(updated);
     renderEiActions(updated);
     renderEiLines(updated.lines);
     recalcEiTotals();
-    setEiStatusMsg('Changes saved successfully.');
+    setEiStatusMsg('Amendment saved — figures recalculated, deposit refund synchronized, audit trail updated.');
     loadEiDepositRefundInfo(updated.id);
   } catch (err) {
-    setEiStatusMsg('Error saving: ' + (err.message || err));
+    const message = 'Error saving amendment: ' + (err.message || err);
+    setEiStatusMsg(message);
+    setEiAmendStatus(message, true);
+  } finally {
+    if (btn) btn.disabled = false;
   }
+}
+
+async function saveFinalizedEi() {
+  const id = document.getElementById('ei-id').value;
+  if (!id) return setEiStatusMsg('No exit invoice to save.');
+  if (!isAdmin()) return setEiStatusMsg('Only management (admin) can amend a finalized settlement.');
+  // Confirmation is required before any amendment is saved (show original vs
+  // amended figures; nothing is written until CONFIRM is pressed).
+  openEiAmendConfirm(collectEiAmendmentBody());
 }
 
 async function deleteExitInvoice() {
@@ -2743,6 +2977,11 @@ async function openArchiveDetail(id) {
     const stmts = Array.isArray(a.statements) ? a.statements : [];
     const exitInv = a.exit_invoice ? (typeof a.exit_invoice === 'string' ? JSON.parse(a.exit_invoice) : a.exit_invoice) : null;
     const fin = a.financial_snapshot ? (typeof a.financial_snapshot === 'string' ? JSON.parse(a.financial_snapshot) : a.financial_snapshot) : null;
+    // FULL DEPOSIT RESTORATION: when this exit was cancelled and the tenancy
+    // reinstated, the frozen settlement figures are history only — the live
+    // deposit balance is the FULL restored deposit.
+    const drRow = a.deposit_refund_row || null;
+    const exitVoided = !!drRow && drRow.refund_status === 'cancelled_reinstated';
     setTextEl('archive-detail-title', `Archived Tenancy — ${a.tenant_name}`);
     setTextEl('archive-detail-sub', `Unit ${a.tenant_code} · ${a.property_name || '—'} · Archived ${a.archived_at ? new Date(a.archived_at).toLocaleString() : '—'}`);
 
@@ -2768,7 +3007,7 @@ async function openArchiveDetail(id) {
           <p class="text-xs text-slate-500 font-mono">Deposit Paid</p><p class="font-mono text-sm text-cyan-400">${ksh(a.deposit_paid)}</p>
         </div>
         <div class="bg-slate-900 border border-slate-700 rounded p-3">
-          <p class="text-xs text-slate-500 font-mono">Deposit Refund</p><p class="font-mono text-sm text-cyan-400">${ksh(a.deposit_refund)}</p>
+          <p class="text-xs text-slate-500 font-mono">Deposit Refund${exitVoided ? ' (VOID — exit cancelled)' : ''}</p><p class="font-mono text-sm ${exitVoided ? 'text-emerald-400' : 'text-cyan-400'}">${exitVoided ? ksh(drRow.deposit_restored_amount || a.deposit_paid) + ' <span class="text-xs text-emerald-400">(deposit restored in full)</span>' : ksh(a.deposit_refund)}</p>
         </div>
         <div class="bg-slate-900 border border-slate-700 rounded p-3">
           <p class="text-xs text-slate-500 font-mono">Final Balance</p><p class="font-mono text-sm ${a.final_balance > 0 ? 'text-rose-400' : 'text-green-400'}">${ksh(a.final_balance)}</p>
@@ -2780,15 +3019,15 @@ async function openArchiveDetail(id) {
       </div>` : ''}
 
       ${exitInv ? `<div class="bg-slate-900 border border-slate-700 rounded p-3">
-        <p class="text-xs text-slate-500 font-mono mb-2">Exit Invoice ${escapeHtml(exitInv.exit_number || a.exit_invoice_number || '')}</p>
+        <p class="text-xs text-slate-500 font-mono mb-2">Exit Invoice ${escapeHtml(exitInv.exit_number || a.exit_invoice_number || '')}${exitVoided ? ' — <span class="text-rose-400 font-bold">CANCELLED / VOID (all deductions null &amp; void)</span>' : ''}</p>
         <table class="w-full text-sm cyber-table">
           <thead><tr><th>Item</th><th class="text-right">Amount</th></tr></thead>
-          <tbody>${(exitInv.lines || []).map(l => `<tr><td>${escapeHtml(l.description || l.category || '—')}</td><td class="text-right font-mono">${ksh(l.amount)}</td></tr>`).join('')}
+          <tbody>${(exitInv.lines || []).map(l => `<tr><td>${escapeHtml(l.description || l.category || '—')}${exitVoided ? ' <span class="text-rose-400 text-xs">(VOID)</span>' : ''}</td><td class="text-right font-mono${exitVoided ? ' line-through opacity-60' : ''}">${ksh(l.amount)}</td></tr>`).join('')}
           </tbody>
           <tfoot>
-            <tr><td class="text-slate-400">Total Deductions</td><td class="text-right font-mono text-rose-400">${ksh(exitInv.deductions_total)}</td></tr>
-            <tr><td class="text-slate-400">Outstanding Balance</td><td class="text-right font-mono">${ksh(exitInv.outstanding_balance)}</td></tr>
-            <tr class="font-bold"><td class="text-white">Final Settlement</td><td class="text-right font-mono text-green-400">${ksh(exitInv.final_settlement)}</td></tr>
+            <tr><td class="text-slate-400">Total Deductions${exitVoided ? ' (VOID)' : ''}</td><td class="text-right font-mono text-rose-400${exitVoided ? ' line-through opacity-60' : ''}">${ksh(exitInv.deductions_total)}</td></tr>
+            <tr><td class="text-slate-400">Outstanding Balance${exitVoided ? ' (VOID)' : ''}</td><td class="text-right font-mono${exitVoided ? ' line-through opacity-60' : ''}">${ksh(exitInv.outstanding_balance)}</td></tr>
+            <tr class="font-bold"><td class="text-white">Final Settlement${exitVoided ? ' (VOID)' : ''}</td><td class="text-right font-mono text-green-400${exitVoided ? ' line-through opacity-60' : ''}">${ksh(exitInv.final_settlement)}</td></tr>
           </tfoot>
         </table>
       </div>` : ''}
@@ -2973,8 +3212,8 @@ async function openTenancyHistory(archiveId) {
       ['Total Other Charges', ksh(s.total_other_charged), 'text-white'],
       ['Other Charges Paid', ksh(s.total_other_paid), 'text-green-400'],
       ['Deposit Paid', ksh(s.deposit_paid), 'text-cyan-400'],
-      ['Deposit Deductions', ksh(s.deposit_deductions), 'text-rose-400'],
-      ['Deposit Refundable', ksh(s.deposit_refundable), 'text-cyan-300'],
+      [s.deposit_deductions_voided ? 'Deposit Deductions (VOID — exit cancelled)' : 'Deposit Deductions', ksh(s.deposit_deductions), s.deposit_deductions_voided ? 'text-slate-500 line-through' : 'text-rose-400'],
+      [s.deposit_deductions_voided ? 'Deposit Refundable (restored in full)' : 'Deposit Refundable', ksh(s.deposit_refundable), 'text-cyan-300'],
       ['Deposit Refunded', ksh(s.deposit_refunded), 'text-cyan-300'],
       ['Final Outstanding Balance', ksh(s.final_outstanding), s.final_outstanding > 0 ? 'text-rose-400' : 'text-green-400'],
       ['Final Exit Invoice Amount', h.exit_invoice ? ksh(s.exit_invoice_amount) : '—', 'text-white'],
@@ -7559,7 +7798,47 @@ document.getElementById('td-payments-tbody')?.addEventListener('click', async (e
   const downloadId = e.target.dataset.tdDownloadReceipt;
   if (viewId || downloadId) {
     try {
-      const { document } = await api.paymentReceipt(viewId || downloadId);
+      const id = viewId || downloadId;
+      // SECURITY DEPOSIT UTILIZATION reuses the official document pipeline.
+      if (String(id).startsWith('sdu:')) {
+        const docId = String(id).slice(4);
+        const result = await api.documentBlob(docId, viewId ? 'print' : 'download');
+        const url = URL.createObjectURL(result.blob || result);
+        if (viewId) window.open(url, '_blank');
+        else {
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = result.filename || `security-deposit-utilization-${docId}.pdf`;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+        }
+        setTimeout(() => URL.revokeObjectURL(url), 60000);
+        return;
+      }
+      // DEPOSIT REFUND UTILIZATION rows carry their own internal receipt
+      if (String(id).startsWith('dru-')) {
+        const utilId = String(id).slice(4);
+        const result = await api.druReceipt(utilId);
+        if (result && result.blob) {
+          const url = URL.createObjectURL(result.blob);
+          if (viewId) {
+            window.open(url, '_blank');
+          } else {
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = result.filename || 'deposit-refund-utilization.pdf';
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+          }
+          setTimeout(() => URL.revokeObjectURL(url), 60000);
+        } else {
+          throw new Error('Receipt not generated for this utilization yet');
+        }
+        return;
+      }
+      const { document } = await api.paymentReceipt(id);
       if (!document) throw new Error('No receipt available for this payment');
       if (viewId) await openDocumentViewModal(document);
       else await downloadDocumentFile(document);
@@ -7570,6 +7849,10 @@ document.getElementById('td-payments-tbody')?.addEventListener('click', async (e
   }
   const deleteId = e.target.dataset.tdDeletePayment;
   if (!deleteId) return;
+  if (String(deleteId).startsWith('dru-') || String(deleteId).startsWith('sdu:')) {
+    alert('Deposit utilization records are permanent financial records and cannot be deleted.');
+    return;
+  }
   if (!requireOnline('deleteFinancial', effectiveOffline, showToast)) return;
   if (!confirm('Are you sure you want to delete this payment record? All of its allocations (rent, deposit, garbage, water, charges, balances) will be rolled back.')) return;
   try {
@@ -10676,6 +10959,7 @@ document.getElementById('btn-ei-close-final')?.addEventListener('click', () => {
   document.getElementById('exit-invoice-modal').classList.add('hidden');
 });
 document.getElementById('btn-ei-edit')?.addEventListener('click', startEditFinalizedEi);
+document.getElementById('btn-ei-cancel-exit')?.addEventListener('click', openCancelExitFromEi);
 document.getElementById('btn-ei-save-finalized')?.addEventListener('click', async () => {
   const btn = document.getElementById('btn-ei-save-finalized');
   btn.disabled = true;
@@ -10692,6 +10976,7 @@ document.querySelectorAll('input[name="ei-rent-treatment"]').forEach(radio => {
   radio.addEventListener('change', () => {
     const proRatedRow = document.getElementById('ei-pro-rated-row');
     if (proRatedRow) proRatedRow.classList.toggle('hidden', radio.value !== 'pro_rated');
+    refreshEiProRatedAmount();
     recalcEiTotals();
   });
 });
@@ -10701,8 +10986,89 @@ document.querySelectorAll('input[name="ei-deposit-treatment"]').forEach(radio =>
   radio.addEventListener('change', recalcEiTotals);
 });
 
-// Pro-rated days input handler
-document.getElementById('ei-pro-rated-days')?.addEventListener('input', recalcEiTotals);
+// Pro-rated days input handler (days drive the formula unless the rent
+// amount was manually corrected — a corrected amount always wins)
+document.getElementById('ei-pro-rated-days')?.addEventListener('input', () => {
+  refreshEiProRatedAmount();
+  recalcEiTotals();
+});
+
+// Pro-rated rent amount correction ("correct rent amounts")
+document.getElementById('ei-pro-rated-amount')?.addEventListener('input', () => {
+  window._eiRentAmountSource = 'manual';
+  recalcEiTotals();
+});
+
+// Amendment confirmation (CONFIRM / CANCEL)
+document.getElementById('btn-ei-confirm-amend')?.addEventListener('click', confirmEiAmend);
+document.getElementById('btn-ei-cancel-amend')?.addEventListener('click', () => {
+  document.getElementById('ei-amend-confirm-modal')?.classList.add('hidden');
+  setEiAmendStatus('');
+  setEiStatusMsg('Amendment cancelled — nothing was saved.');
+});
+document.getElementById('ei-amend-confirm-modal')?.addEventListener('click', (e) => {
+  if (e.target.id === 'ei-amend-confirm-modal') e.target.classList.add('hidden');
+});
+
+// ── APPLY REFUND TO ANOTHER UNIT — modal controls ───────────────────────────
+document.getElementById('btn-dru-close')?.addEventListener('click', () => document.getElementById('dru-modal')?.classList.add('hidden'));
+document.getElementById('btn-dru-cancel')?.addEventListener('click', () => {
+  document.getElementById('dru-modal')?.classList.add('hidden');
+});
+document.getElementById('btn-dru-add-row')?.addEventListener('click', () => {
+  document.getElementById('dru-rows')?.appendChild(druRowTemplate());
+  _druQuote = null;
+  document.getElementById('dru-quote')?.classList.add('hidden');
+  document.getElementById('btn-dru-apply')?.classList.add('hidden');
+});
+document.getElementById('btn-dru-preview')?.addEventListener('click', async () => {
+  const destinations = collectDruDestinations();
+  if (!destinations.length) {
+    alert('Select at least one destination unit and enter the amount to utilize.');
+    return;
+  }
+  try {
+    const q = _druMode === 'security_deposit_utilization'
+      ? await api.useDepositPreview(_druRefund.id, destinations)
+      : await api.druPreview(_druRefund.id, destinations);
+    renderDruQuote(q);
+  } catch (err) {
+    alert(err.message);
+  }
+});
+document.getElementById('btn-dru-use-deposit')?.addEventListener('click', () => document.getElementById('btn-dru-apply')?.click());
+document.getElementById('btn-dru-apply')?.addEventListener('click', async () => {
+  const destinations = collectDruDestinations();
+  const ownerAuth = document.getElementById('dru-owner-auth').value.trim();
+  if (!destinations.length) { alert('Select at least one destination unit.'); return; }
+  const isSdu = _druMode === 'security_deposit_utilization';
+  if (!ownerAuth) { alert(isSdu ? 'Management authorization is required.' : 'Authorization from the original refund owner is required.'); return; }
+  if (!_druQuote) { alert('Preview the allocation first.'); return; }
+  if (!confirm(`${formatKes(_druQuote.total_utilized)} SECURITY DEPOSIT UTILIZATION across ${destinations.length} active tenanc${destinations.length === 1 ? 'y' : 'ies'}? This records internal settlement receipt(s) — NOT cash payments.`)) return;
+  const applyBtn = document.getElementById(isSdu ? 'btn-dru-use-deposit' : 'btn-dru-apply');
+  if (applyBtn) applyBtn.disabled = true;
+  try {
+    const body = {
+      destinations,
+      notes: document.getElementById('dru-notes').value.trim() || null,
+      idempotency_key: `use-deposit:${_druRefund.id}:${destinations.map((d) => `${d.tenant_code}:${d.amount}`).join('|')}`,
+    };
+    let res;
+    if (isSdu) {
+      res = await api.useDepositApply(_druRefund.id, { ...body, management_authorization: ownerAuth });
+    } else {
+      res = await api.druApply(_druRefund.id, { ...body, owner_authorization: ownerAuth });
+    }
+    document.getElementById('dru-modal').classList.add('hidden');
+    const refs = (res.utilizations || []).map((u) => u.utilization_ref).join(', ');
+    alert(`${isSdu ? 'SECURITY DEPOSIT UTILIZATION' : 'Deposit refund utilization'} recorded: ${refs}.\nRemaining refundable balance: ${formatKes(res.available_after)}.\n${isSdu ? `Settlement status: ${res.settlement_status || '—'}.\n` : ''}Receipts were generated in the receiving tenant(s) name(s).`);
+    if (drDetailId) openDrDetail(drDetailId);
+  } catch (err) {
+    alert(err.message);
+  } finally {
+    if (applyBtn) applyBtn.disabled = false;
+  }
+});
 
 // Archive view handlers
 document.getElementById('btn-archive-refresh')?.addEventListener('click', loadArchive);
@@ -13281,6 +13647,7 @@ function renderDepositRefundSummary(s) {
 }
 
 function getDrCountdown(refund) {
+  if (refund.utilization_settlement_status === 'CLOSED – FULLY SETTLED') return '<span class="text-green-400">CLOSED — FULLY SETTLED</span>';
   if (refund.refund_status === 'refunded') return '<span class="text-green-400">REFUNDED</span>';
   if (refund.refund_status === 'no_refund_due') return '<span class="text-slate-500">N/A</span>';
   if (!refund.refund_due_date) return '<span class="text-slate-500">—</span>';
@@ -13295,7 +13662,11 @@ function getDrCountdown(refund) {
   return '<span class="text-slate-300">' + diff + ' days</span>';
 }
 
-function getDrStatusBadge(status) {
+function getDrStatusBadge(status, refund = null) {
+  if (refund?.utilization_settlement_status) {
+    const full = refund.utilization_settlement_status === 'CLOSED – FULLY SETTLED';
+    return `<span class="status-badge ${full ? 'badge-active' : 'badge-pending'}"><span class="status-dot"></span>${full ? 'CLOSED — FULLY SETTLED' : 'PARTIALLY SETTLED'}</span>`;
+  }
   const map = {
     pending: '<span class="status-badge badge-pending"><span class="status-dot"></span>Pending</span>',
     due_soon: '<span class="status-badge badge-pending"><span class="status-dot"></span>Due Soon</span>',
@@ -13331,7 +13702,7 @@ function renderDepositRefundTable(refunds) {
       '<td class="text-right font-mono font-bold text-green-400">' + formatKes(r.refundable_amount) + '</td>' +
       '<td class="font-mono text-sm">' + fmtDate(r.refund_due_date) + '</td>' +
       '<td class="font-mono text-sm">' + getDrCountdown(r) + '</td>' +
-      '<td>' + getDrStatusBadge(r.refund_status) + '</td>' +
+      '<td>' + getDrStatusBadge(r.refund_status, r) + '</td>' +
       '<td class="text-right"><button type="button" data-dr-view="' + r.id + '" class="action-btn">View</button></td>' +
       '</tr>';
   }).join('');
@@ -13378,14 +13749,14 @@ document.querySelectorAll('[data-dr-filter]').forEach(card => {
   });
 });
 
-async function openDrDetail(id) {
+async function openDrDetail(id, options = {}) {
   drDetailId = id;
   const modal = document.getElementById('dr-detail-modal');
   try {
     const { refund } = await api.getDepositRefund(id);
     if (!refund) return;
 
-    document.getElementById('dr-detail-status').innerHTML = getDrStatusBadge(refund.refund_status);
+    document.getElementById('dr-detail-status').innerHTML = getDrStatusBadge(refund.refund_status, refund);
     setTextEl('dr-detail-tenant', refund.tenant_name || refund.tenant_code);
     setTextEl('dr-detail-phone', refund.tenant_phone || '—');
     setTextEl('dr-detail-property', refund.property_name || '—');
@@ -13400,22 +13771,55 @@ async function openDrDetail(id) {
       refund.refund_status === 'due_today' ? 'text-amber-400 font-bold' : 'font-bold';
 
     setTextEl('dr-detail-deposit-paid', formatKes(refund.deposit_paid));
+    // ORIGINAL deposit payment identity (transaction code / receipt / date) —
+    // permanently linked to the tenant across restorations and unit transfers
+    {
+      const depRefEl = document.getElementById('dr-detail-dep-ref');
+      if (depRefEl) {
+        const hasRef = refund.deposit_payment_reference || refund.deposit_payment_receipt;
+        depRefEl.textContent = hasRef
+          ? [refund.deposit_payment_reference ? `Txn ${refund.deposit_payment_reference}` : null,
+            refund.deposit_payment_receipt ? `Receipt ${refund.deposit_payment_receipt}` : null,
+            refund.deposit_payment_date ? `paid ${String(refund.deposit_payment_date).slice(0, 10)}` : null]
+            .filter(Boolean).join(' · ')
+          : 'Recorded on tenant account (no separate deposit payment)';
+      }
+    }
     setTextEl('dr-detail-dep-rent', '-' + formatKes(refund.deposit_applied_to_rent));
     setTextEl('dr-detail-dep-ded', '-' + formatKes(refund.deposit_applied_to_deductions));
     setTextEl('dr-detail-deductions', formatKes(refund.deductions_total));
     setTextEl('dr-detail-refundable', formatKes(refund.refundable_amount));
 
+    // FULL DEPOSIT RESTORATION breakdown (exit cancellation): the deposit
+    // balance is ALWAYS the full original deposit — exit deductions voided.
+    const restorePanel = document.getElementById('dr-restoration-panel');
+    if (restorePanel) {
+      const cancelled = refund.refund_status === 'cancelled_reinstated';
+      restorePanel.classList.toggle('hidden', !cancelled);
+      if (cancelled) {
+        const restored = Number(refund.deposit_restored_amount || refund.deposit_paid || 0);
+        const voided = refund.deductions_voided_amount != null
+          ? Number(refund.deductions_voided_amount)
+          : Math.max(0, Number(refund.deposit_paid || 0) - Number(refund.refundable_amount || 0));
+        setTextEl('dr-restore-original', formatKes(restored));
+        setTextEl('dr-restore-voided', formatKes(voided));
+        setTextEl('dr-restore-after', formatKes(restored));
+      }
+    }
+
     const linesPanel = document.getElementById('dr-detail-lines-panel');
     const linesTbody = document.getElementById('dr-detail-lines-tbody');
     let lines = [];
     try { lines = typeof refund.ei_lines === 'string' ? JSON.parse(refund.ei_lines) : (refund.ei_lines || []); } catch (_) {}
+    const linesVoided = refund.refund_status === 'cancelled_reinstated' || lines.some((l) => l.voided);
     if (lines.length) {
       linesPanel.classList.remove('hidden');
       linesTbody.innerHTML = lines.map(l => {
         const cat = escapeHtml(l.category || l.label || '—');
-        const desc = escapeHtml(l.description || l.label || '—');
+        const desc = escapeHtml(l.description || l.label || '—') + (linesVoided ? ' <span class="font-bold" style="color:#b91c1c;">(VOID — exit cancelled)</span>' : '');
         const amt = formatKes(l.amount);
-        return '<tr><td class="text-sm">' + cat + '</td><td class="text-sm">' + desc + '</td><td class="text-right font-mono text-rose-400">' + amt + '</td></tr>';
+        const amtStyle = linesVoided ? ' text-decoration:line-through; opacity:.65;' : '';
+        return '<tr><td class="text-sm">' + cat + '</td><td class="text-sm">' + desc + '</td><td class="text-right font-mono text-rose-400" style="' + amtStyle + '">' + amt + '</td></tr>';
       }).join('');
     } else {
       linesPanel.classList.add('hidden');
@@ -13435,15 +13839,42 @@ async function openDrDetail(id) {
       txPanel.classList.add('hidden');
     }
 
-    const canRefund = refund.refund_status !== 'refunded' && refund.refund_status !== 'no_refund_due' && Number(refund.refundable_amount) > 0;
+    const refundAvailable = Math.max(0, Number(refund.refundable_amount || 0) - Number(refund.amount_refunded || 0) - Number(refund.amount_utilized || 0));
+    const canRefund = refund.refund_status !== 'refunded' && refund.refund_status !== 'no_refund_due' && refundAvailable > 0;
     document.getElementById('btn-dr-record-refund').style.display = canRefund ? '' : 'none';
     document.getElementById('btn-dr-view-exit-invoice').style.display = refund.exit_invoice_id ? '' : 'none';
+
+    // EDIT (amend finalized settlement) — management only, opens the
+    // settlement editor with rent treatment + deductions for this refund.
+    const editBtn = document.getElementById('btn-dr-edit-settlement');
+    if (editBtn) {
+      editBtn.style.display = (refund.exit_invoice_id && isAdmin()) ? '' : 'none';
+      editBtn.onclick = async () => {
+        document.getElementById('dr-detail-modal').classList.add('hidden');
+        await openExitInvoiceModal(refund.tenant_code, refund.exit_invoice_id);
+        startEditFinalizedEi();
+      };
+    }
+    // APPLY REFUND TO ANOTHER UNIT — admin, while an available balance remains
+    const applyBtn = document.getElementById('btn-dr-apply-refund');
+    if (applyBtn) {
+      const available = Math.max(0, Number(refund.refundable_amount || 0) - Number(refund.amount_refunded || 0) - Number(refund.amount_utilized || 0));
+      applyBtn.style.display = (isAdmin() && available > 0 && refund.refund_status !== 'cancelled_reinstated') ? '' : 'none';
+      applyBtn.onclick = () => openDruModal(refund);
+    }
+    const useBtn = document.getElementById('btn-dr-use-deposit');
+    if (useBtn) {
+      useBtn.classList.toggle('hidden', !(isAdmin() && refundAvailable > 0 && refund.refund_status !== 'cancelled_reinstated'));
+      useBtn.onclick = () => openDruModal(refund, { securityDepositUtilization: true });
+    }
+    loadDrAmendments(refund.exit_invoice_id);
 
     // Cancel Refund / Reinstate Deposit — shown ONLY when eligible
     // (finalized exit + unpaid + not already processed).
     const cancelBtn = document.getElementById('btn-dr-cancel-reinstate');
     cancelBtn.classList.add('hidden');
     api.drEligibility(id).then((el) => {
+      renderDrUnitPanel(el);
       if (el.eligible) {
         cancelBtn.classList.remove('hidden');
         cancelBtn.onclick = () => openDrReinstateModal(el);
@@ -13451,8 +13882,54 @@ async function openDrDetail(id) {
     }).catch(() => {});
 
     modal.classList.remove('hidden');
+    if (options.openUseDeposit) {
+      modal.classList.add('hidden');
+      openDruModal(refund, { securityDepositUtilization: true });
+    }
   } catch (err) {
     console.error('[DepositRefunds] Detail load failed:', err);
+  }
+}
+
+// Amendment audit trail: original vs amended figures, date, responsible user.
+async function loadDrAmendments(exitInvoiceId) {
+  const list = document.getElementById('dr-amendments-list');
+  if (!list) return;
+  if (!exitInvoiceId) { list.innerHTML = '<p class="text-slate-500">No amendments recorded.</p>'; return; }
+  try {
+    const { amendments } = await api.getExitInvoiceAmendments(exitInvoiceId);
+    if (!amendments || !amendments.length) {
+      list.innerHTML = '<p class="text-slate-500">No amendments recorded. This settlement stands as finalized.</p>';
+      return;
+    }
+    list.innerHTML = amendments.map(a => {
+      let d = {};
+      try { d = typeof a.details === 'string' ? JSON.parse(a.details) : (a.details || {}); } catch (_) {}
+      const o = d.original || {};
+      const n = d.amended || {};
+      const line = (label, ov, nv) => String(ov) !== String(nv)
+        ? `<div class="flex justify-between gap-3"><span class="text-slate-400">${label}</span><span><span class="text-slate-500 line-through">${escapeHtml(String(ov))}</span> → <span class="text-cyan-300 font-bold">${escapeHtml(String(nv))}</span></span></div>`
+        : '';
+      return `<div class="bg-slate-900/60 border border-slate-700 rounded p-2">
+        <div class="flex justify-between gap-3 text-slate-300">
+          <span class="font-bold text-amber-200">${escapeHtml(a.actor || '—')}</span>
+          <span>${fmtDate((a.created_at || '').slice(0, 10))} ${(a.created_at || '').slice(11, 16)}</span>
+        </div>
+        ${d.reason ? `<div class="text-slate-400 mt-1">Reason: ${escapeHtml(d.reason)}</div>` : ''}
+        <div class="mt-1 space-y-0.5">
+          ${line('Rent treatment', o.rent_treatment, n.rent_treatment)}
+          ${line('Rent charged', formatKes(o.rent_charged_amount), formatKes(n.rent_charged_amount))}
+          ${line('Overstayed days', o.pro_rated_days ?? '—', n.pro_rated_days ?? '—')}
+          ${line('Deductions total', formatKes(o.deductions_total), formatKes(n.deductions_total))}
+          ${line('Outstanding balance', formatKes(o.outstanding_balance), formatKes(n.outstanding_balance))}
+          ${line('Net refund / (amount due)', formatKes(o.final_settlement), formatKes(n.final_settlement))}
+          ${line('Final refundable', formatKes(o.deposit_refund), formatKes(n.deposit_refund))}
+          ${line('Move-out date', o.move_out_date || '—', n.move_out_date || '—')}
+        </div>
+      </div>`;
+    }).join('');
+  } catch (_) {
+    list.innerHTML = '<p class="text-slate-500">No amendments recorded.</p>';
   }
 }
 
@@ -13464,7 +13941,7 @@ document.getElementById('btn-dr-detail-close')?.addEventListener('click', () => 
 let _drElig = null;
 
 function riRow(label, value) {
-  return `<div class="flex justify-between gap-4"><span class="text-slate-400">${escapeHtml(label)}</span><span class="text-white text-right">${escapeHtml(String(value ?? '—'))}</span></div>`;
+  return `<div class="flex justify-between gap-4"><span class="text-slate-400">${escapeHtml(label)}</span><span class="font-semibold text-right">${escapeHtml(String(value ?? '—'))}</span></div>`;
 }
 
 function openDrReinstateModal(el) {
@@ -13500,6 +13977,7 @@ function openDrReinstateModal(el) {
     document.getElementById('ri-zone-other-note').textContent =
       `The original unit (${o.unit}) is occupied by ${el.current_occupancy.current_tenant_name || 'another tenant'} — their tenancy will NOT be touched. Reassign the original tenant to a vacant unit, or hold the deposit without a unit.`;
     loadRiHouses();
+    loadRiAvailableUnits();
     document.getElementById('ri-house').value = '';
     document.getElementById('ri-unit').innerHTML = '<option value="">Select unit…</option>';
     document.getElementById('ri-unit-details').classList.add('hidden');
@@ -13565,6 +14043,91 @@ function onRiUnitChange() {
   }).catch(() => {});
 }
 
+// SELECT UNIT from the availability overview (fills the dropdowns + preview)
+async function pickRiUnit(hp, unit) {
+  const house = document.getElementById('ri-house');
+  if (!house) return;
+  house.value = hp;
+  await onRiHouseChange();
+  const unitSel = document.getElementById('ri-unit');
+  if (unitSel) unitSel.value = unit;
+  onRiUnitChange();
+}
+
+// Available units ACROSS the existing properties (vacant, unreserved,
+// unassigned) — management picks any of them directly.
+async function loadRiAvailableUnits() {
+  const box = document.getElementById('ri-available-units');
+  if (!box) return;
+  box.innerHTML = '<p class="text-slate-500">Loading available units…</p>';
+  try {
+    const { units } = await api.drAllVacantUnits();
+    if (!units || !units.length) {
+      box.innerHTML = '<p class="text-slate-500">No vacant units across the properties right now.</p>';
+      return;
+    }
+    const byHouse = {};
+    for (const u of units) {
+      const key = u.house_name || u.house_paybill;
+      (byHouse[key] = byHouse[key] || []).push(u);
+    }
+    box.innerHTML = Object.entries(byHouse).map(([house, list]) =>
+      `<div><p class="text-cyan-300 font-bold">${escapeHtml(house)}</p>` +
+      list.map((u) => `<button type="button" class="block w-full text-left px-2 py-1 rounded hover:bg-slate-700/60" data-ri-pick-house="${escapeHtml(u.house_paybill)}" data-ri-pick-unit="${escapeHtml(u.unit)}">${escapeHtml(u.unit_label)} — rent ${formatKes(u.rent_amount)}</button>`).join('') +
+      `</div>`
+    ).join('');
+    box.querySelectorAll('[data-ri-pick-unit]').forEach((btn) => {
+      btn.addEventListener('click', () => pickRiUnit(btn.dataset.riPickHouse, btn.dataset.riPickUnit));
+    });
+  } catch (err) {
+    box.innerHTML = `<p class="text-rose-400">${escapeHtml(err.message || 'Failed to load available units')}</p>`;
+  }
+}
+
+// ── Unit assignment: transfer history + Assign Unit (held deposits) ─────────
+let _drAssignInst = null;
+
+function renderDrUnitPanel(el) {
+  const panel = document.getElementById('dr-unit-assign-panel');
+  if (!panel) return;
+  const inst = el && el.reinstatement;
+  if (!inst) { panel.classList.add('hidden'); return; }
+  panel.classList.remove('hidden');
+  const history = document.getElementById('dr-unit-history');
+  const controls = document.getElementById('dr-assign-controls');
+  const outcomeText = inst.outcome === 'DEPOSIT_ONLY'
+    ? 'Deposit held — NO unit assigned yet'
+    : inst.outcome === 'REASSIGNED'
+      ? `Transferred after confirmation`
+      : 'Reinstated in the original unit';
+  if (history) {
+    history.innerHTML =
+      `Previous unit assignment: <b class="text-white">${escapeHtml(inst.original_unit || '—')}</b> (${escapeHtml(inst.original_house_paybill || '—')})` +
+      ` → New unit assignment: <b class="text-white">${escapeHtml(inst.new_unit || '—')}</b>${inst.new_house_paybill ? ` (${escapeHtml(inst.new_house_paybill)})` : ''}` +
+      `<br/>${escapeHtml(outcomeText)} · deposit restored ${formatKes(inst.deposit_restored)} · original transaction code preserved`;
+  }
+  const held = inst.outcome === 'DEPOSIT_ONLY';
+  if (controls) controls.classList.toggle('hidden', !held);
+  if (held) {
+    _drAssignInst = inst;
+    loadDrAssignHouses();
+    const unitSel = document.getElementById('dr-assign-unit');
+    if (unitSel) unitSel.innerHTML = '<option value="">Select unit…</option>';
+    document.getElementById('dr-assign-details')?.classList.add('hidden');
+    document.getElementById('btn-dr-assign-confirm')?.classList.add('hidden');
+  }
+}
+
+async function loadDrAssignHouses() {
+  const sel = document.getElementById('dr-assign-house');
+  if (!sel) return;
+  try {
+    const { houses } = await api.drHouseOptions();
+    sel.innerHTML = '<option value="">Select property…</option>' + (houses || []).map((h) =>
+      `<option value="${escapeHtml(h.paybill_number)}">${escapeHtml(h.house_name || '')} (${escapeHtml(h.paybill_number)})</option>`).join('');
+  } catch (_) { /* keep empty */ }
+}
+
 async function submitRi(mode) {
   const reason = document.getElementById('ri-reason').value.trim();
   const resEl = document.getElementById('ri-result');
@@ -13584,13 +14147,18 @@ async function submitRi(mode) {
   resEl.className = 'text-sm font-mono text-cyan-300 mt-2';
   try {
     const res = await api.drCancelReinstate(_drElig ? _drElig.id ?? drDetailId : drDetailId, body);
-    resEl.textContent = `✓ Done — status: Cancelled / Reinstated${res.receipt_document ? ' · receipt generated' : ''}.`;
+    resEl.textContent = `✓ Done — Exit cancelled / tenancy reinstated. Deposit restored in full and all exit deductions nullified${res.receipt_document ? ' · receipt generated' : ''}.`;
     resEl.className = 'text-sm font-mono text-green-400 mt-2';
     loadDepositRefunds();
     if (res.receipt_document) {
       setTimeout(() => { document.getElementById('dr-reinstate-modal')?.classList.add('hidden'); openDocumentViewModal(res.receipt_document); }, 700);
     }
     if (drDetailId) openDrDetail(drDetailId);
+    // Refresh the Tenant Exit screen so it shows the CANCELLED / VOID state
+    const eiModal = document.getElementById('exit-invoice-modal');
+    if (eiModal && !eiModal.classList.contains('hidden') && _drElig?.exit?.exit_invoice_id) {
+      setTimeout(() => openExitInvoiceModal(_drElig.original?.tenant_code || '', _drElig.exit.exit_invoice_id), 50);
+    }
   } catch (err) {
     resEl.textContent = err.message || 'Failed';
     resEl.className = 'text-sm font-mono text-rose-400 mt-2';
@@ -13601,6 +14169,233 @@ document.getElementById('btn-ri-close')?.addEventListener('click', () => documen
 document.getElementById('btn-ri-same')?.addEventListener('click', () => submitRi('same_unit'));
 document.getElementById('btn-ri-hold')?.addEventListener('click', () => submitRi('hold'));
 document.getElementById('btn-ri-reassign')?.addEventListener('click', () => submitRi('reassign'));
+// SELECT UNIT: confirm the chosen vacant unit (preview + enable CONFIRM)
+document.getElementById('btn-ri-select-unit')?.addEventListener('click', () => {
+  const resEl = document.getElementById('ri-result');
+  const hp = document.getElementById('ri-house').value;
+  const unit = document.getElementById('ri-unit').value;
+  if (!hp || !unit) {
+    if (resEl) {
+      resEl.textContent = 'Select a property and a unit first.';
+      resEl.className = 'text-sm font-mono text-rose-400 mt-2';
+    }
+    return;
+  }
+  onRiUnitChange();
+});
+
+// ── Assign Unit (held deposits): SELECT UNIT / CONFIRM ASSIGNMENT / CANCEL ──
+document.getElementById('dr-assign-house')?.addEventListener('change', async () => {
+  const hp = document.getElementById('dr-assign-house').value;
+  const unitSel = document.getElementById('dr-assign-unit');
+  if (unitSel) unitSel.innerHTML = '<option value="">Select unit…</option>';
+  document.getElementById('dr-assign-details')?.classList.add('hidden');
+  document.getElementById('btn-dr-assign-confirm')?.classList.add('hidden');
+  if (!hp) return;
+  try {
+    const { units } = await api.drVacantUnits(hp);
+    if (!units || !units.length) {
+      if (unitSel) unitSel.innerHTML = '<option value="">No vacant units in this property</option>';
+      return;
+    }
+    if (unitSel) unitSel.innerHTML = '<option value="">Select unit…</option>' + units.map((u) =>
+      `<option value="${escapeHtml(u.unit)}">${escapeHtml(u.unit_label)} — rent ${Number(u.rent_amount).toLocaleString()}</option>`).join('');
+  } catch (_) { /* keep empty */ }
+});
+
+document.getElementById('btn-dr-assign-select')?.addEventListener('click', () => {
+  const hp = document.getElementById('dr-assign-house').value;
+  const unit = document.getElementById('dr-assign-unit').value;
+  const details = document.getElementById('dr-assign-details');
+  const confirmBtn = document.getElementById('btn-dr-assign-confirm');
+  if (!hp || !unit) {
+    if (details) {
+      details.classList.remove('hidden');
+      details.textContent = 'Select a property and a unit first.';
+    }
+    return;
+  }
+  api.drVacantUnits(hp).then(({ house, units }) => {
+    const u = units.find((x) => x.unit === unit);
+    if (!u) {
+      if (details) {
+        details.classList.remove('hidden');
+        details.textContent = 'Selected unit is no longer available — refresh and pick another.';
+      }
+      return;
+    }
+    if (details) {
+      details.classList.remove('hidden');
+      details.innerHTML = `Property: <b class="text-white">${escapeHtml(house?.house_name || hp)}</b> · Unit: <b class="text-white">${escapeHtml(u.unit_label)}</b><br/>Monthly rent: <b class="text-white">${formatKes(u.rent_amount)}</b> · the original deposit and transaction code follow the tenant`;
+    }
+    if (confirmBtn) confirmBtn.classList.remove('hidden');
+  }).catch(() => {});
+});
+
+document.getElementById('btn-dr-assign-cancel')?.addEventListener('click', () => {
+  document.getElementById('dr-assign-controls')?.classList.add('hidden');
+});
+
+document.getElementById('btn-dr-assign-confirm')?.addEventListener('click', async () => {
+  if (!_drAssignInst) return;
+  const hp = document.getElementById('dr-assign-house').value;
+  const unit = document.getElementById('dr-assign-unit').value;
+  if (!hp || !unit) return;
+  if (!confirm(`Confirm assignment of unit ${unit} (${hp})? The original deposit and transaction history follow the tenant.`)) return;
+  const confirmBtn = document.getElementById('btn-dr-assign-confirm');
+  if (confirmBtn) confirmBtn.disabled = true;
+  try {
+    await api.drAssignHeldUnit(_drAssignInst.id, { new_house_paybill: hp, new_unit: unit });
+    if (drDetailId) openDrDetail(drDetailId);
+  } catch (err) {
+    const details = document.getElementById('dr-assign-details');
+    if (details) {
+      details.classList.remove('hidden');
+      details.textContent = err.message || 'Assignment failed';
+    }
+  } finally {
+    if (confirmBtn) confirmBtn.disabled = false;
+  }
+});
+
+// ── APPLY REFUND TO ANOTHER UNIT (deposit refund utilization) ───────────────
+let _druRefund = null;
+let _druTenants = null;
+let _druQuote = null;
+let _druMode = 'deposit_refund_utilization';
+
+function druRowTemplate() {
+  const div = document.createElement('div');
+  div.className = 'border border-slate-700 rounded p-3';
+  div.setAttribute('data-dru-row', '1');
+  div.innerHTML = `
+    <div class="flex flex-wrap gap-3 items-end">
+      <div class="flex-1 min-w-[170px]"><label class="form-label">Property</label>
+        <select class="cyber-input" data-dru-house><option value="">Select property…</option></select></div>
+      <div class="flex-1 min-w-[170px]"><label class="form-label">UNIT (any unit)</label>
+        <select class="cyber-input" data-dru-tenant><option value="">Select unit…</option></select></div>
+      <div class="flex-1 min-w-[130px]"><label class="form-label">Amount to utilize (KES)</label>
+        <input type="number" min="1" class="cyber-input" data-dru-amount /></div>
+      <button type="button" class="qc-btn text-xs" data-dru-remove>✕ Remove</button>
+    </div>
+    <div class="mt-2 text-xs font-mono text-slate-300" data-dru-charges>Select a unit to see its outstanding charges.</div>`;
+  const houseSel = div.querySelector('[data-dru-house]');
+  const tenantSel = div.querySelector('[data-dru-tenant]');
+  const chargesEl = div.querySelector('[data-dru-charges]');
+  const houses = {};
+  const activeStatuses = ['active', 'paid', 'partially paid', 'overdue'];
+  for (const t of (_druTenants || [])) {
+    if (_druMode === 'security_deposit_utilization'
+      && !activeStatuses.includes(String(t.status || '').toLowerCase())) continue;
+    const hp = t.house_id || '—';
+    (houses[hp] = houses[hp] || []).push(t);
+  }
+  houseSel.innerHTML = '<option value="">Select property…</option>' + Object.keys(houses).map((hp) =>
+    `<option value="${escapeHtml(hp)}">${escapeHtml((houses[hp][0] || {}).property_name || hp)} (${escapeHtml(hp)})</option>`).join('');
+  houseSel.addEventListener('change', () => {
+    const list = houses[houseSel.value] || [];
+    tenantSel.innerHTML = '<option value="">Select unit…</option>' + list.map((t) =>
+      `<option value="${escapeHtml(t.tenant_code)}">${escapeHtml(t.unit_label || t.tenant_code)} — ${escapeHtml(t.name || '(no name)')}</option>`).join('');
+    chargesEl.textContent = 'Select a unit to see its outstanding charges.';
+  });
+  tenantSel.addEventListener('change', async () => {
+    const code = tenantSel.value;
+    if (!code) { chargesEl.textContent = 'Select a unit to see its outstanding charges.'; return; }
+    chargesEl.textContent = 'Loading charges…';
+    try {
+      const d = await api.druCharges(code);
+      const c = d.charges || {};
+      chargesEl.innerHTML =
+        `Registered tenant: <b class="text-white">${escapeHtml(d.tenant_name || d.tenant_code)}</b> · ${escapeHtml(d.property_name || '')} · Unit ${escapeHtml(d.unit || '')}<br/>` +
+        `Arrears: <b class="text-rose-300">${formatKes(c.arrears)}</b> · Current billing charges: <b class="text-amber-300">${formatKes(c.rent_due)}</b> · ` +
+        `Other approved charges: <b class="text-amber-200">${formatKes(Number(c.penalties || 0) + Number(c.maintenance || 0) + Number(c.other || 0) + Number(c.garbage || 0) + Number(c.water || 0) + Number(c.agreement || 0))}</b>` +
+        ` · Deposit shortfall: <b>${formatKes(c.deposit_shortfall)}</b> · <b class="text-cyan-300">Total outstanding: ${formatKes(c.total)}</b>`;
+    } catch (err) {
+      chargesEl.textContent = err.message || 'Failed to load charges';
+    }
+  });
+  div.querySelector('[data-dru-remove]').addEventListener('click', () => {
+    div.remove();
+    _druQuote = null;
+    document.getElementById('dru-quote')?.classList.add('hidden');
+    document.getElementById('btn-dru-apply')?.classList.add('hidden');
+    document.getElementById('btn-dru-use-deposit')?.classList.add('hidden');
+  });
+  return div;
+}
+
+function collectDruDestinations() {
+  const rows = document.querySelectorAll('#dru-rows [data-dru-row]');
+  const destinations = [];
+  rows.forEach((row) => {
+    const code = row.querySelector('[data-dru-tenant]')?.value || '';
+    const amount = Number(row.querySelector('[data-dru-amount]')?.value || 0);
+    if (code && amount > 0) destinations.push({ tenant_code: code, amount });
+  });
+  return destinations;
+}
+
+async function openDruModal(refund, options = {}) {
+  _druRefund = refund;
+  _druMode = options.securityDepositUtilization ? 'security_deposit_utilization' : 'deposit_refund_utilization';
+  _druQuote = null;
+  const modal = document.getElementById('dru-modal');
+  if (!modal) return;
+  if (!_druTenants) {
+    try { _druTenants = (await api.tenants()).tenants || []; } catch (_) { _druTenants = []; }
+  }
+  const available = Math.max(0, Number(refund.refundable_amount || 0) - Number(refund.amount_refunded || 0) - Number(refund.amount_utilized || 0));
+  document.getElementById('dru-source').innerHTML = [
+    ['Original refund owner', `${escapeHtml(refund.tenant_name || refund.tenant_code)} (${escapeHtml(refund.tenant_code)})`],
+    ['Source unit', escapeHtml(refund.unit_label || refund.tenant_code)],
+    ['Exit invoice reference', escapeHtml(refund.exit_number || '—')],
+    ['Original refundable amount', formatKes(refund.refundable_amount)],
+    ['Already refunded (cash)', formatKes(refund.amount_refunded)],
+    ['Already utilized (internal)', formatKes(refund.amount_utilized)],
+    ['Available to utilize', `<b class="text-cyan-300">${formatKes(available)}</b>`],
+    ['Original deposit reference (preserved)', escapeHtml(refund.deposit_payment_reference || '— (tenant account)')],
+  ].map(([k, v]) => `<div><p class="text-slate-500">${k}</p><p class="text-white">${v}</p></div>`).join('');
+  const rowsBox = document.getElementById('dru-rows');
+  rowsBox.innerHTML = '';
+  rowsBox.appendChild(druRowTemplate());
+  document.getElementById('dru-owner-auth').value = '';
+  document.getElementById('dru-notes').value = '';
+  document.getElementById('dru-quote')?.classList.add('hidden');
+  document.getElementById('btn-dru-apply')?.classList.add('hidden');
+  document.getElementById('btn-dru-use-deposit')?.classList.add('hidden');
+  const isSdu = _druMode === 'security_deposit_utilization';
+  document.getElementById('dru-modal-title').textContent = isSdu ? 'USE DEPOSIT — SECURITY DEPOSIT UTILIZATION' : 'APPLY REFUND TO ANOTHER UNIT';
+  document.getElementById('dru-modal-note').innerHTML = isSdu
+    ? 'Internal allocation of a confirmed refundable security deposit against <b>ACTIVE tenancies only</b> across the managed portfolio — <b>NOT a cash, M-Pesa or bank payment</b>. Requires explicit management authorization. Full or partial amounts are allowed; unused balance stays with the source refund.'
+    : 'Internal allocation of the deposit refund&apos;s available balance against another unit&apos;s outstanding charges — <b>NOT a cash, M-Pesa or bank payment</b>. Requires authorization from the original refund owner and management approval. Original deposit references and payment dates are preserved separately.';
+  document.getElementById('dru-auth-label').textContent = isSdu ? 'Management authorization *' : 'Authorization from the original refund owner *';
+  modal.classList.remove('hidden');
+}
+
+function renderDruQuote(q) {
+  _druQuote = q;
+  const box = document.getElementById('dru-quote');
+  const body = document.getElementById('dru-quote-body');
+  if (!box || !body) return;
+  const allocRows = (a) => (a || []).map((x) =>
+    `<div class="flex justify-between gap-3"><span class="text-slate-400">${escapeHtml(x.description || x.charge_type)}${x.reference ? ` (${escapeHtml(x.reference)})` : ''}</span><span class="text-white">${formatKes(x.amount)}</span></div>`).join('');
+  body.innerHTML = `
+    <div class="grid grid-cols-2 md:grid-cols-3 gap-2 text-xs font-mono mb-2">
+      <div><p class="text-slate-500">Original refundable amount</p><p class="text-white">${formatKes(q.refund.refundable_amount)}</p></div>
+      <div><p class="text-slate-500">Amount utilized (this approval)</p><p class="text-cyan-300 font-bold">${formatKes(q.total_utilized)}</p></div>
+      <div><p class="text-slate-500">Remaining refundable balance</p><p class="text-emerald-300 font-bold">${formatKes(q.remaining_refundable_balance)}</p></div>
+    </div>
+    ${q.destinations.map((d) => `
+      <div class="border border-slate-700 rounded p-2 mb-2">
+        <p class="text-xs text-white font-bold mb-1">Destination unit: ${escapeHtml(d.unit)} (${escapeHtml(d.tenant_name || d.tenant_code)}) — ${escapeHtml(d.property_name || '')}</p>
+        <div class="text-xs font-mono space-y-0.5 mb-1">${allocRows(d.allocation)}</div>
+        <p class="text-xs font-mono text-slate-300">Allocation per charge total: <b class="text-cyan-300">${formatKes(d.amount_utilized)}</b> · Remaining destination balance: <b class="text-amber-300">${formatKes(d.remaining_destination_balance)}</b></p>
+      </div>`).join('')}
+    <p class="text-xs text-slate-400">Approving creates one internal DEPOSIT REFUND UTILIZATION record per unit with a unique reference and receipt — no cash, M-Pesa or bank payment is created.</p>`;
+  box.classList.remove('hidden');
+  document.getElementById('btn-dru-apply')?.classList.toggle('hidden', _druMode === 'security_deposit_utilization');
+  document.getElementById('btn-dru-use-deposit')?.classList.toggle('hidden', _druMode !== 'security_deposit_utilization');
+}
 document.getElementById('ri-house')?.addEventListener('change', onRiHouseChange);
 document.getElementById('ri-unit')?.addEventListener('change', onRiUnitChange);
 
@@ -13628,7 +14423,7 @@ document.getElementById('btn-dr-record-refund')?.addEventListener('click', async
   try {
     const { refund } = await api.getDepositRefund(drDetailId);
     if (!refund) return;
-    const outstanding = Number(refund.refundable_amount || 0) - Number(refund.amount_refunded || 0);
+    const outstanding = Math.max(0, Number(refund.refundable_amount || 0) - Number(refund.amount_refunded || 0) - Number(refund.amount_utilized || 0));
     document.getElementById('dr-record-id').value = refund.id;
     setTextEl('dr-record-tenant', refund.tenant_name || refund.tenant_code);
     setTextEl('dr-record-outstanding', formatKes(outstanding));
@@ -13654,6 +14449,7 @@ document.getElementById('btn-dr-record-cancel')?.addEventListener('click', () =>
 document.getElementById('dr-record-modal')?.addEventListener('click', (e) => {
   if (e.target === document.getElementById('dr-record-modal')) {
     document.getElementById('dr-record-modal').classList.add('hidden');
+    document.getElementById('dr-detail-modal')?.classList.remove('hidden');
   }
 });
 
@@ -13671,6 +14467,8 @@ document.getElementById('dr-record-form')?.addEventListener('submit', async (e) 
   if (!method) return alert('Please select a payment method.');
   if (method === 'M-Pesa' && !ref.trim()) return alert('M-Pesa transaction reference is required.');
 
+  const submitBtn = e.submitter || document.querySelector('#dr-record-form button[type="submit"]');
+  if (submitBtn) submitBtn.disabled = true;
   try {
     const result = await api.recordDepositRefund(id, {
       amount: Number(amount),
@@ -13686,6 +14484,8 @@ document.getElementById('dr-record-form')?.addEventListener('submit', async (e) 
     openDrDetail(id);
   } catch (err) {
     alert('Failed to record refund: ' + (err.message || err));
+  } finally {
+    if (submitBtn) submitBtn.disabled = false;
   }
 });
 

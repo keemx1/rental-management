@@ -1,5 +1,5 @@
 const express = require('express');
-const { requireAuthActive } = require('../middleware/auth');
+const { requireAuthActive, requireAdmin } = require('../middleware/auth');
 const store = require('../storage/store');
 const whatsapp = require('../config/whatsapp');
 const { generateAndStoreExitInvoice } = require('../services/documentStore');
@@ -87,6 +87,46 @@ router.put('/:id', async (req, res) => {
     res.json({ exit_invoice: invoice });
   } catch (err) {
     res.status(500).json({ error: 'Failed to update exit invoice: ' + err.message });
+  }
+});
+
+// Amend a FINALIZED settlement (Deposit Refund editing, Phase 1).
+// Management-only, confirmation required. Recalculates every dependent
+// figure, syncs the linked deposit refund record and writes an audit entry
+// with the original vs amended figures (see store.amendFinalizedExitInvoice).
+router.post('/:id/amend', requireAdmin, async (req, res) => {
+  try {
+    const body = req.body || {};
+    const result = await store.amendFinalizedExitInvoice(req.params.id, {
+      confirm: body.confirm === true,
+      reason: body.reason,
+      lines: body.lines,
+      rent_treatment: body.rent_treatment,
+      rent_charged_amount: body.rent_charged_amount != null ? Number(body.rent_charged_amount) : null,
+      pro_rated_days: body.pro_rated_days,
+      rent_treatment_reason: body.rent_treatment_reason,
+      settlement_decision_reason: body.settlement_decision_reason,
+      move_out_date: body.move_out_date,
+    }, req.user?.username);
+    if (!result) return res.status(404).json({ error: 'Exit invoice not found' });
+    if (result.error) {
+      const status = ['EXIT_INVOICE_NOT_FINALIZED', 'CONFIRMATION_REQUIRED', 'DUPLICATE_DEDUCTION', 'EXIT_CANCELLED'].includes(result.code)
+        ? 409 : 400;
+      return res.status(status).json({ error: result.error, code: result.code });
+    }
+    res.json({ exit_invoice: result.exit_invoice, refund: result.refund });
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to amend exit invoice: ' + err.message });
+  }
+});
+
+// Amendment audit trail (original vs amended figures, date, responsible user).
+router.get('/:id/amendments', async (req, res) => {
+  try {
+    const rows = await store.listAuditLog('exit_invoice', String(req.params.id), 100);
+    res.json({ amendments: rows.filter((r) => r.action === 'exit_settlement_amended') });
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to load amendment history: ' + err.message });
   }
 });
 

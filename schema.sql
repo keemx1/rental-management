@@ -810,6 +810,17 @@ BEGIN
   ) THEN
     ALTER TABLE exit_invoices ADD COLUMN finalized_by VARCHAR(128) NULL;
   END IF;
+  -- CANCEL EXIT / REINSTATE TENANCY: a cancelled exit keeps its finalized
+  -- record forever, but its settlement (final rent + all exit deductions) is
+  -- NULLIFIED — flagged here and excluded from every money consumer.
+  IF NOT EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_name = 'exit_invoices' AND column_name = 'exit_cancelled_at'
+  ) THEN
+    ALTER TABLE exit_invoices ADD COLUMN exit_cancelled_at TIMESTAMPTZ NULL;
+    ALTER TABLE exit_invoices ADD COLUMN exit_cancelled_by VARCHAR(128) NULL;
+    ALTER TABLE exit_invoices ADD COLUMN exit_cancelled_reason TEXT NULL;
+  END IF;
 END $$;
 
 -- =====================================================================
@@ -1227,7 +1238,22 @@ CREATE TABLE IF NOT EXISTS deposit_refunds (
   remarks TEXT NULL,
 
   refund_status VARCHAR(32) NOT NULL DEFAULT 'pending'
-    CHECK (refund_status IN ('pending', 'due_soon', 'due_today', 'overdue', 'refunded', 'partially_refunded', 'no_refund_due')),
+    CHECK (refund_status IN ('pending', 'due_soon', 'due_today', 'overdue', 'refunded', 'partially_refunded', 'no_refund_due', 'cancelled_reinstated')),
+
+  -- CANCEL EXIT / REINSTATE TENANCY + FULL DEPOSIT RESTORATION: when the exit
+  -- and its pending refund are cancelled, the FULL original deposit is
+  -- restored and every exit deduction is voided — never retained against the
+  -- restored deposit. The original exit figures stay in exit_invoices + audit.
+  deposit_restored_amount DECIMAL(14, 2) NULL,
+  deductions_voided_amount DECIMAL(14, 2) NULL,
+  -- DEPOSIT REFUND UTILIZATION: cumulative internal utilization of the
+  -- available refund (never cash) — remaining available =
+  -- refundable_amount - amount_refunded - amount_utilized
+  amount_utilized DECIMAL(14, 2) NOT NULL DEFAULT 0,
+  -- SECURITY DEPOSIT UTILISATION (integrated USE DEPOSIT settlement record)
+  utilization_settlement_status VARCHAR(32) NULL,
+  utilization_settlement_ref VARCHAR(64) NULL,
+  utilization_settlement_date DATE NULL,
 
   created_by VARCHAR(64) NULL,
   refunded_by VARCHAR(64) NULL,
@@ -1239,6 +1265,49 @@ CREATE INDEX IF NOT EXISTS idx_dep_ref_tenant ON deposit_refunds (tenant_code);
 CREATE INDEX IF NOT EXISTS idx_dep_ref_exit_invoice ON deposit_refunds (exit_invoice_id);
 CREATE INDEX IF NOT EXISTS idx_dep_ref_status ON deposit_refunds (refund_status);
 CREATE INDEX IF NOT EXISTS idx_dep_ref_due_date ON deposit_refunds (refund_due_date);
+
+-- ============================================================
+-- DEPOSIT REFUND UTILIZATION (on another unit)
+-- An authorized, management-approved ALLOCATION of a finalized deposit
+-- refund's available balance to charges on any unit in the system. It is an
+-- INTERNAL transaction with a unique reference — never a cash/M-Pesa/bank
+-- payment — and it preserves the original deposit reference and payment date
+-- separately from the utilization reference and utilization date.
+-- ============================================================
+CREATE TABLE IF NOT EXISTS deposit_refund_utilizations (
+  id SERIAL PRIMARY KEY,
+  utilization_ref VARCHAR(64) UNIQUE NOT NULL,
+  batch_ref VARCHAR(64) NULL,
+  deposit_refund_id INTEGER NOT NULL,
+  exit_invoice_id INTEGER NULL,
+  exit_number VARCHAR(64) NULL,
+  original_tenant_code VARCHAR(64) NOT NULL,
+  source_house_paybill VARCHAR(32) NULL,
+  source_unit VARCHAR(64) NULL,
+  destination_tenant_code VARCHAR(64) NOT NULL,
+  destination_house_paybill VARCHAR(32) NULL,
+  destination_unit VARCHAR(64) NULL,
+  amount_utilized DECIMAL(14, 2) NOT NULL DEFAULT 0,
+  allocation_breakdown JSONB NULL,
+  utilization_date DATE NOT NULL,
+  owner_authorization TEXT NOT NULL,
+  approved_by VARCHAR(128) NOT NULL,
+  notes TEXT NULL,
+  original_deposit_reference VARCHAR(128) NULL,
+  original_deposit_receipt VARCHAR(64) NULL,
+  original_deposit_date DATE NULL,
+  receipt_document_id INTEGER NULL,
+  receipt_number VARCHAR(64) NULL,
+  settlement_mode VARCHAR(40) NOT NULL DEFAULT 'deposit_refund_utilization',
+  settlement_label VARCHAR(64) NOT NULL DEFAULT 'DEPOSIT REFUND UTILIZATION',
+  previous_outstanding DECIMAL(14, 2) NULL,
+  remaining_outstanding DECIMAL(14, 2) NULL,
+  idempotency_key VARCHAR(128) NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_dru_refund ON deposit_refund_utilizations (deposit_refund_id);
+CREATE INDEX IF NOT EXISTS idx_dru_destination ON deposit_refund_utilizations (destination_tenant_code);
+CREATE INDEX IF NOT EXISTS idx_dru_original ON deposit_refund_utilizations (original_tenant_code);
 
 -- Payment mode details (Invoice 5)
 DO $$
@@ -1519,3 +1588,23 @@ DO $$
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='payments' AND column_name='source') THEN ALTER TABLE payments ADD COLUMN source VARCHAR(32) NOT NULL DEFAULT 'manual'; END IF;
 END $$;
+
+-- ── SECURITY DEPOSIT UTILISATION ACROSS ACTIVE TENANCIES (v103) ──────────────
+-- Integrated USE DEPOSIT settlement of a finalized refund. These columns are
+-- additive: the older DEPOSIT REFUND UTILIZATION workflow keeps its existing
+-- defaults and behaviour. The source refund now carries an explicit settlement
+-- state/date/reference; each utilisation row records its mode, settlement
+-- label, before/after balances and an idempotency key for duplicate protection.
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='deposit_refunds' AND column_name='utilization_settlement_status') THEN ALTER TABLE deposit_refunds ADD COLUMN utilization_settlement_status VARCHAR(32) NULL; END IF;
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='deposit_refunds' AND column_name='utilization_settlement_ref') THEN ALTER TABLE deposit_refunds ADD COLUMN utilization_settlement_ref VARCHAR(64) NULL; END IF;
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='deposit_refunds' AND column_name='utilization_settlement_date') THEN ALTER TABLE deposit_refunds ADD COLUMN utilization_settlement_date DATE NULL; END IF;
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='deposit_refund_utilizations' AND column_name='receipt_number') THEN ALTER TABLE deposit_refund_utilizations ADD COLUMN receipt_number VARCHAR(64) NULL; END IF;
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='deposit_refund_utilizations' AND column_name='settlement_mode') THEN ALTER TABLE deposit_refund_utilizations ADD COLUMN settlement_mode VARCHAR(40) NOT NULL DEFAULT 'deposit_refund_utilization'; END IF;
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='deposit_refund_utilizations' AND column_name='settlement_label') THEN ALTER TABLE deposit_refund_utilizations ADD COLUMN settlement_label VARCHAR(64) NOT NULL DEFAULT 'DEPOSIT REFUND UTILIZATION'; END IF;
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='deposit_refund_utilizations' AND column_name='previous_outstanding') THEN ALTER TABLE deposit_refund_utilizations ADD COLUMN previous_outstanding DECIMAL(14, 2) NULL; END IF;
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='deposit_refund_utilizations' AND column_name='remaining_outstanding') THEN ALTER TABLE deposit_refund_utilizations ADD COLUMN remaining_outstanding DECIMAL(14, 2) NULL; END IF;
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='deposit_refund_utilizations' AND column_name='idempotency_key') THEN ALTER TABLE deposit_refund_utilizations ADD COLUMN idempotency_key VARCHAR(128) NULL; END IF;
+END $$;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_dru_idempotency ON deposit_refund_utilizations (idempotency_key) WHERE idempotency_key IS NOT NULL;

@@ -3540,10 +3540,12 @@ async function getHouseCollectionPosition(houseId, period) {
 
   // Exit invoices raised during the period: final rent charged + deduction
   // lines. Carried-forward arrears (outstanding_balance) is NOT counted —
-  // it was raised in an earlier period.
+  // it was raised in an earlier period. Cancelled exits (Cancel Exit /
+  // Reinstate Tenancy) are excluded: their settlement is void.
   const ex = await query(
     `SELECT rent_charged_amount, lines FROM exit_invoices
-      WHERE house_paybill_number = $1 AND move_out_date >= $2 AND move_out_date < $3`,
+      WHERE house_paybill_number = $1 AND move_out_date >= $2 AND move_out_date < $3
+        AND exit_cancelled_at IS NULL`,
     [houseId, periodStart, periodEnd]
   );
   let exitRent = 0;
@@ -4418,6 +4420,7 @@ async function getDepositsAndNewTenants(house_id, month) {
 
   let depositQ = `
     SELECT p.tenant_code, p.amount, p.payment_date::text AS payment_date,
+           p.receipt_number, p.mpesa_reference,
            t.name AS tenant_name, t.unit_label, h.house_name
     FROM payments p
     LEFT JOIN tenants t ON p.tenant_code = t.tenant_code
@@ -4882,14 +4885,43 @@ async function getTenantStatement(tenantCode, period) {
   };
 
   // ── Same records the Tenant Dashboard reads (live tenancy only) ──────────
+  // PLUS deposit rows currently allocated to this tenant (exit cancellation /
+  // unit transfer keep the ORIGINAL deposit payment identity attached to the
+  // tenant via the allocation columns even when the row is sealed).
   const paymentsRes = await query(
     `SELECT p.*, p.payment_date::text AS payment_date
        FROM payments p
-      WHERE p.tenant_code = $1 AND p.status = 'Approved' AND p.tenancy_id IS NULL
+      WHERE p.tenant_code = $1 AND p.status = 'Approved'
+        AND (p.tenancy_id IS NULL OR p.allocation_tenant_code = $1)
       ORDER BY p.payment_date ASC, p.id ASC`,
     [tenantCode]
   );
   const payments = paymentsRes.rows.map(r => ({ ...r, amount: Number(r.amount) }));
+  // DEPOSIT REFUND UTILIZATION entries — internal allocations of an existing
+  // deposit refund (never cash) — appear on the statement's payment history
+  // with their own internal reference.
+  try {
+    const utilRows = await listDepositRefundUtilizations({ tenantCode });
+    for (const u of utilRows) {
+      const isSdu = u.settlement_mode === 'security_deposit_utilization';
+      const isSource = u.original_tenant_code === tenantCode;
+      payments.push({
+        id: isSdu && u.receipt_document_id ? `sdu:${u.receipt_document_id}` : `dru-${u.id}`,
+        kind: isSdu ? 'security_deposit_utilization' : 'deposit_refund_utilization',
+        direction: isSource ? 'source' : 'destination',
+        payment_type: isSdu ? 'security_deposit_utilization' : 'deposit_refund_utilization',
+        status: 'Approved',
+        amount: Number(u.amount_utilized || 0),
+        payment_date: localDate(u.utilization_date),
+        receipt_number: isSdu ? (u.receipt_number || u.utilization_ref) : u.utilization_ref,
+        mpesa_reference: u.original_deposit_reference || null,
+        notes: isSdu
+          ? `${isSource ? 'REFUNDED – VIA DEPOSIT UTILIZATION' : 'SECURITY DEPOSIT UTILIZATION RECEIVED'} — ${u.source_unit || u.original_tenant_code} → ${u.destination_unit || u.destination_tenant_code} (internal allocation — not cash)`
+          : 'Deposit refund utilization (internal allocation — not cash)',
+        internal_utilization: isSdu,
+      });
+    }
+  } catch (_) { /* utilizations are additive — never block the statement */ }
   const pens = (await query(
     `SELECT * FROM penalties WHERE tenant_code = $1 AND tenancy_id IS NULL
       ORDER BY COALESCE(invoice_date, created_at) ASC, id ASC`,
@@ -5063,11 +5095,22 @@ async function getTenantStatement(tenantCode, period) {
       deposit_amount: depositAmount,
       deposit_paid: depositPaid,
       deposit_balance: Math.max(0, depositAmount - depositPaid),
+      // ORIGINAL deposit payment identity (follows the tenant across exit
+      // cancellations, restorations and unit transfers — never regenerated)
+      deposit_reference: await (async () => {
+        const dp = await getDepositPaymentFor(tenantCode).catch(() => null);
+        return dp ? {
+          code: dp.mpesa_reference || null,
+          receipt_number: dp.receipt_number || null,
+          payment_date: dp.payment_date_text || (dp.payment_date ? String(dp.payment_date).slice(0, 10) : null),
+          amount: Number(dp.amount || 0),
+        } : null;
+      })(),
       credit_balance: creditBalance,
       advance_rent_until: tenant.advance_rent_until || null,
       advance_rent_balance: advanceRentBalance,
       applied_credits: appliedCredits,
-      payments_all_time: payments.reduce((s, p) => s + p.amount, 0),
+      payments_all_time: payments.filter((p) => !p.internal_utilization).reduce((s, p) => s + p.amount, 0),
     },
     payments: periodPayments,
     invoices: chargeRows,
@@ -5106,7 +5149,9 @@ async function getRentInvoiceData(tenantCode, billingPeriod) {
     [tenantCode, fromDate, toDateEnd]
   );
   const payments = paymentsRes.rows.map(r => ({ ...r, amount: Number(r.amount) }));
-  const paymentsReceived = payments.reduce((s, p) => s + p.amount, 0);
+  // Internal deposit utilizations are shown in history but are NOT cash
+  // collections and never feed the statement's "payments received" total.
+  const paymentsReceived = payments.filter((p) => !p.internal_utilization).reduce((s, p) => s + p.amount, 0);
 
   const rentAmount = Number(tenant.rent_amount || 0);
   const garbageShortfall = Math.max(0, Number(tenant.garbage_fee_amount || 0) - Number(tenant.garbage_fee_paid || 0));
@@ -5577,8 +5622,9 @@ async function buildMonthlyReportData(month, housePaybill) {
     amount: Number(p.amount || 0), status: p.status,
   }));
 
-  // Exit invoices finalized this month
-  let exitQ = `SELECT ei.*, t.name AS tenant_name FROM exit_invoices ei LEFT JOIN tenants t ON ei.tenant_code = t.tenant_code WHERE ei.finalized_at >= $1 AND ei.finalized_at < $2`;
+  // Exit invoices finalized this month (cancelled exits excluded — their
+  // settlement was nullified by Cancel Exit / Reinstate Tenancy)
+  let exitQ = `SELECT ei.*, t.name AS tenant_name FROM exit_invoices ei LEFT JOIN tenants t ON ei.tenant_code = t.tenant_code WHERE ei.finalized_at >= $1 AND ei.finalized_at < $2 AND ei.exit_cancelled_at IS NULL`;
   const exitParams = [monthStart, monthEnd];
   if (housePaybill) {
     exitQ += ` AND ei.house_paybill_number = $3`;
@@ -5911,7 +5957,20 @@ async function buildLandlordPack(month, housePaybill = null) {
     total_consumption: s.total_consumption + w.totals.total_consumption,
     total_water_charges: s.total_water_charges + w.totals.total_water_charges,
   }), { total_units: 0, occupied_units: 0, vacant_units: 0, total_consumption: 0, total_water_charges: 0 });
-  return { commission, collections, otherExpenses, charges, waterByHouse: waterByHouse.filter(Boolean), waterTotals };
+  // Informational only: internal deposit utilizations appear in deposit /
+  // reconciliation reporting but are NEVER added to cash collections, revenue,
+  // commissionable rent or landlord payable amounts.
+  let utilizations = [];
+  try {
+    utilizations = (await listDepositRefundUtilizations({})).filter((u) => {
+      const inMonth = String(localDate(u.utilization_date) || '').slice(0, 7) === month;
+      const inProperty = !housePaybill
+        || u.destination_house_paybill === housePaybill
+        || u.source_house_paybill === housePaybill;
+      return inMonth && inProperty;
+    });
+  } catch (_) { /* reporting stays additive */ }
+  return { commission, collections, otherExpenses, charges, waterByHouse: waterByHouse.filter(Boolean), waterTotals, utilizations };
 }
 async function buildEnhancedMonthlyReport(month, housePaybill) {
   const monthStart = `${month}-01`;
@@ -6204,7 +6263,34 @@ async function buildEnhancedMonthlyReport(month, housePaybill) {
     const priorCredit = Number(priorPrepay[t.tenant_code] || 0);
     const moneyForCharges = (notYetMovedIn ? totalReceived : (totalReceived - depositPaid)) + priorCredit;
     const totalPaid = chargePaidTotal;
-    const balance = (openingArrears + rentDue) - moneyForCharges;
+    // REPORT MODEL (management 2026-11-07): the row is CHARGES - ACTUAL PAYMENTS
+    // = OUTSTANDING. Charges = deposit + water + garbage + penalties + billed
+    // rent + balance B/F (visible components, every figure traceable to its
+    // source); payments = the FULL cumulative amount actually received in the
+    // month (never reduced by allocations) plus prepayments credited here (the
+    // #44 cumulative roll-up). Balance = Total Due - Rent Paid.
+    const garbageAmountCfg = Number(t.garbage_fee_amount || 0);
+    const garbageStillOwed = Math.max(0, garbageAmountCfg - Number(t.garbage_fee_paid || 0));
+    const garbageSettledThisPeriod = paymentDetail.reduce((s, d) => s + Number(d.alloc_garbage || 0), 0);
+    // Garbage billed in the month = settled this month + still owed today (the
+    // one-time-safe water pattern; a paid one-time 2,000 never re-bills).
+    const garbageDue = Math.min(garbageAmountCfg, garbageSettledThisPeriod + garbageStillOwed);
+    const depositStillOwed = Math.max(0, Number(t.deposit_amount || 0) - Number(t.deposit_paid || 0));
+    // Deposit is a CHARGE for moved-in tenants (refundable security, billed once:
+    // settled-this-month + still-owed). For a tenant NOT yet moved in by the
+    // report month the deposit money is CREDIT/overpayment, not a held security
+    // (#43 BH32/BH1/BH23 class) - so it is not a charge for them.
+    const depositDue = notYetMovedIn ? 0 : (depositPaid + depositStillOwed);
+    const rentCharge = billedRent;
+    const rentDueTotal = depositDue + waterDue + garbageDue + penaltyTotal + rentCharge + netArrears;
+    // Cumulative amount credited to the month = money received in it + early
+    // prepayments credited here (#44) - the "full cumulative amount actually
+    // received" (B44: 10,000 shown as paid, not 5,000).
+    const rentPaidFull = totalReceived + priorCredit;
+    // Balance = Total Rent Due - Rent Paid (the report formula; equals the Excel
+    // cell exactly so recalculation never disagrees with the cached row).
+    const balance = rentDueTotal - rentPaidFull;
+
 
     // Status: negative = genuine overpayment/credit; ~0 = cleared; positive = owing.
     // PARTIALLY PAID when ANY money was received (even toward arrears/deposit) and a
@@ -6229,17 +6315,26 @@ async function buildEnhancedMonthlyReport(month, housePaybill) {
       paymentDate = latestPayment.payment_date || '';
     }
 
+    // ALL payment dates / references / receipts of the month, in the same
+    // chronological, mutually-matched order (never just the latest). Each
+    // receipt carries its actual payment amount (spec 4).
+    const listDates = paymentDetail.map((d) => d.payment_date ? d.payment_date.slice(0, 10) : '').filter(Boolean).join('\n');
+    const listRefs = paymentDetail.map((d) => d.transaction_ref || '-').join('\n');
+    const listReceipts = paymentDetail.map((d) => (d.receipt_number || '-') + ' (KES ' + Number(d.amount || 0).toLocaleString('en-KE') + ')').join('\n');
+
     units.push({
       unit_number: t.unit_label || t.tenant_code, tenant_name: t.name,
-      telephone: t.phone_number || '', deposit: depositPaid, water: waterDue,
-      penalty: penaltyTotal, monthly_rent: rentAmount, balance_bf: netArrears,
-      rent_due: rentDue, rent_paid: totalPaid, receipt_no: receiptNo,
-      transaction_ref: transactionRef, payment_date: paymentDate,
+      telephone: t.phone_number || '', deposit: depositDue, water: waterDue,
+      garbage: garbageDue, penalty: penaltyTotal, monthly_rent: rentCharge,
+      balance_bf: netArrears, rent_due: rentDueTotal, rent_paid: rentPaidFull,
+      receipt_no: listReceipts, transaction_ref: listRefs, payment_date: listDates,
       balance, status, payment_mode: paymentMode,
+      prior_credit: priorCredit,
       // Complete transaction history for this tenant/period (traceability).
       payment_count: paymentDetail.length,
       payments: paymentDetail,
     });
+
 
     // Status-count key normalisation: the unit row displays 'PARTIALLY PAID'
     // (space) but the counters are keyed PARTIALLY_PAID (underscore) — before
@@ -6809,17 +6904,19 @@ function computeExitSettlement(opts) {
   const penalties = summary ? Number(summary.totals.penalties || 0) : 0;
   const garbage = summary ? Number(summary.totals.garbage_fee || 0) : 0;
 
-  // 1. Determine rent charged based on treatment
+  // 1. Determine rent charged based on treatment. An explicit corrected
+  // amount (management decision) always wins; otherwise the treatment
+  // formula applies (full month / pro-rated days / waived).
   let rentCharged = 0;
-  if (rentTreatment === 'full_month') {
-    rentCharged = rentAmount;
+  if (rentChargedAmount != null) {
+    rentCharged = rentChargedAmount;
   } else if (rentTreatment === 'pro_rated' && proRatedDays) {
     const dailyRate = rentAmount / 30;
     rentCharged = Math.round(dailyRate * proRatedDays);
   } else if (rentTreatment === 'waived') {
     rentCharged = 0;
-  } else if (rentChargedAmount != null) {
-    rentCharged = rentChargedAmount;
+  } else {
+    rentCharged = rentAmount;
   }
 
   // 2. Outstanding = arrears + rent charged + penalties + garbage
@@ -6970,8 +7067,14 @@ async function updateExitInvoice(id, patch = {}) {
 
   // Management decision fields (use patch value, or keep existing)
   const rentTreatment = patch.rent_treatment || existing.rent_treatment || 'full_month';
-  const rentChargedAmount = patch.rent_charged_amount != null ? Number(patch.rent_charged_amount) : existing.rent_charged_amount;
   const proRatedDays = patch.pro_rated_days != null ? Number(patch.pro_rated_days) : existing.pro_rated_days;
+  // Rent figure: an explicit corrected amount wins; an untouched rent decision
+  // keeps the stored figure verbatim; otherwise the treatment formula applies.
+  const decisionChanged = (patch.rent_treatment != null && patch.rent_treatment !== (existing.rent_treatment || 'full_month'))
+    || (patch.pro_rated_days != null && Number(patch.pro_rated_days) !== (existing.pro_rated_days != null ? Number(existing.pro_rated_days) : null));
+  const rentChargedAmount = patch.rent_charged_amount != null
+    ? Number(patch.rent_charged_amount)
+    : (decisionChanged ? null : Number(existing.rent_charged_amount || 0));
 
   // Compute settlement
   const settlement = tenant ? computeExitSettlement({
@@ -7113,6 +7216,334 @@ async function deleteExitInvoice(id) {
   await query('DELETE FROM deposit_refunds WHERE exit_invoice_id = $1', [id]);
   await query('DELETE FROM exit_invoices WHERE id = $1', [id]);
   return true;
+}
+
+// ---- Amendments of FINALIZED exit settlements (Deposit Refund editing) ----
+// A finalized settlement may only be corrected through this explicit,
+// management-confirmed path. It recalculates the settlement from the
+// corrections, keeps every untouched figure exactly as finalized, syncs the
+// linked deposit refund record in the same transaction, and writes an audit
+// entry with the ORIGINAL and AMENDED figures, the date and the responsible
+// user. It never creates payments, receipts or journal entries.
+
+function normalizeAmendmentLines(rawLines) {
+  return (Array.isArray(rawLines) ? rawLines : [])
+    .map((l) => ({
+      category: String(l.category || 'other').toLowerCase(),
+      description: String(l.description || l.category || 'Deduction').trim(),
+      amount: Math.round(Number(l.amount || 0) * 100) / 100,
+    }))
+    .filter((l) => l.amount > 0);
+}
+
+/**
+ * Recalculate a finalized settlement from the amendment patch.
+ * - Rent decision: explicit corrected amount wins; unchanged treatment/days
+ *   keep the finalized rent figure verbatim; otherwise recompute
+ *   (full month / pro-rated days / waived).
+ * - Non-rent outstanding (arrears + penalties + garbage) is frozen at the
+ *   finalized figures so an amendment never absorbs unrelated account moves.
+ * - Deposit paid + water charges are preserved (requirement: deposit amounts
+ *   and receipts are never reset).
+ */
+function computeAmendmentSettlement(existing, opts) {
+  const { lines, linesTotal, rentTreatment, rentChargedAmount, proRatedDays, rentBasis } = opts;
+
+  let rentCharged;
+  if (rentChargedAmount != null) {
+    rentCharged = Number(rentChargedAmount);
+  } else if (!opts.treatmentChanged) {
+    rentCharged = Number(existing.rent_charged_amount || 0);
+  } else if (rentTreatment === 'waived') {
+    rentCharged = 0;
+  } else if (rentTreatment === 'pro_rated' && proRatedDays) {
+    rentCharged = Math.round((Number(rentBasis || 0) / 30) * proRatedDays);
+  } else {
+    rentCharged = Number(rentBasis || 0);
+  }
+  rentCharged = Math.max(0, Math.round(rentCharged * 100) / 100);
+
+  const nonRentOutstanding = Math.max(
+    0,
+    Number(existing.outstanding_balance || 0) - Number(existing.rent_charged_amount || 0)
+  );
+  const outstanding = Math.round((nonRentOutstanding + rentCharged) * 100) / 100;
+
+  // Refundable amount = deposit paid + water charges (both preserved).
+  const refundableAmount = Number(existing.deposit_paid || 0) + Number(existing.water_charges || 0);
+  const totalDeductions = Math.round((outstanding + linesTotal) * 100) / 100;
+  const finalSettlement = Math.round((refundableAmount - totalDeductions) * 100) / 100;
+  const depositRefund = Math.max(0, finalSettlement);
+
+  return {
+    rentCharged,
+    nonRentOutstanding,
+    outstanding,
+    refundableAmount,
+    totalDeductions,
+    finalSettlement,
+    depositRefund,
+  };
+}
+
+/**
+ * Amend a FINALIZED exit invoice / deposit refund settlement.
+ * Returns { exit_invoice, refund } or { error, code }.
+ */
+async function amendFinalizedExitInvoice(id, patch = {}, actor = null) {
+  const existing = await getExitInvoice(id);
+  if (!existing) return null;
+  if (existing.status !== 'Finalized') {
+    return {
+      error: 'Only finalized settlements can be amended here. Edit drafts with the normal edit flow.',
+      code: 'EXIT_INVOICE_NOT_FINALIZED',
+    };
+  }
+  // A cancelled exit settlement is void — its deductions are nullified and it
+  // can no longer be amended (Cancel Exit / Reinstate Tenancy).
+  if (existing.exit_cancelled_at) {
+    return {
+      error: 'This exit was cancelled and its settlement voided (tenancy reinstated). A cancelled settlement cannot be amended.',
+      code: 'EXIT_CANCELLED',
+    };
+  }
+  // Requirement: confirmation is mandatory before any amendment is saved.
+  if (patch.confirm !== true) {
+    return {
+      error: 'Amendment not confirmed. Management must confirm the amendment before it is saved.',
+      code: 'CONFIRMATION_REQUIRED',
+    };
+  }
+
+  const tenant = await getTenant(existing.tenant_code);
+  const rentBasis = Number(tenant?.rent_amount || existing.rent_charged_amount || 0);
+
+  // ---- Deduction lines: add / edit / remove, duplicates refused ----------
+  const lines = normalizeAmendmentLines(patch.lines != null ? patch.lines : existing.lines);
+  const seen = new Set();
+  for (const l of lines) {
+    const key = `${l.category}|${l.description.toLowerCase()}|${l.amount.toFixed(2)}`;
+    if (seen.has(key)) {
+      return {
+        error: `Duplicate deduction line refused: "${l.description}" (${l.category}) of KES ${l.amount} appears more than once. Remove the duplicate before saving.`,
+        code: 'DUPLICATE_DEDUCTION',
+      };
+    }
+    seen.add(key);
+  }
+  const linesTotal = Math.round(lines.reduce((s, l) => s + l.amount, 0) * 100) / 100;
+
+  // ---- Rent decision (preserve verbatim when unchanged) -----------------
+  const origTreatment = existing.rent_treatment || 'full_month';
+  const origDays = existing.pro_rated_days != null ? Number(existing.pro_rated_days) : null;
+  const rentTreatment = patch.rent_treatment || origTreatment;
+  const proRatedDays = patch.pro_rated_days != null ? (Number(patch.pro_rated_days) || null) : origDays;
+  const treatmentChanged = rentTreatment !== origTreatment || proRatedDays !== origDays;
+
+  const settlement = computeAmendmentSettlement(existing, {
+    lines,
+    linesTotal,
+    rentTreatment,
+    rentChargedAmount: patch.rent_charged_amount != null ? Number(patch.rent_charged_amount) : null,
+    proRatedDays,
+    rentBasis,
+    treatmentChanged,
+  });
+
+  const moveOutDate = patch.move_out_date || existing.move_out_date || null;
+
+  // ---- Original vs amended figures for the audit trail -----------------
+  const figureSet = (s) => ({
+    rent_treatment: rentTreatmentOf(s),
+    rent_charged_amount: Number(s.rent_charged_amount || 0),
+    pro_rated_days: s.pro_rated_days != null ? Number(s.pro_rated_days) : null,
+    deductions: normalizeAmendmentLines(s.lines),
+    deductions_total: Number(s.deductions_total || 0),
+    outstanding_balance: Number(s.outstanding_balance || 0),
+    total_deductions: Math.round((Number(s.outstanding_balance || 0) + Number(s.deductions_total || 0)) * 100) / 100,
+    refundable_amount: Number(s.deposit_paid || 0) + Number(s.water_charges || 0),
+    deposit_refund: Number(s.deposit_refund || 0),
+    final_settlement: Number(s.final_settlement || 0),
+    move_out_date: s.move_out_date || null,
+    reason: s.reason || null,
+    rent_treatment_reason: s.rent_treatment_reason || null,
+    settlement_decision_reason: s.settlement_decision_reason || null,
+  });
+  const originalFigures = figureSet(existing);
+  const amendedFigures = figureSet({
+    ...existing,
+    rent_treatment: rentTreatment,
+    rent_charged_amount: settlement.rentCharged,
+    pro_rated_days: proRatedDays,
+    lines,
+    deductions_total: linesTotal,
+    outstanding_balance: settlement.outstanding,
+    deposit_refund: settlement.depositRefund,
+    final_settlement: settlement.finalSettlement,
+    move_out_date: moveOutDate,
+    reason: patch.reason != null ? patch.reason : existing.reason,
+    rent_treatment_reason: patch.rent_treatment_reason != null ? patch.rent_treatment_reason : existing.rent_treatment_reason,
+    settlement_decision_reason: patch.settlement_decision_reason != null ? patch.settlement_decision_reason : existing.settlement_decision_reason,
+  });
+
+  const refundRow = await getDepositRefundByExitInvoice(Number(id));
+  const amountRefunded = Number(refundRow?.amount_refunded || 0);
+  const amountUtilized = Number(refundRow?.amount_utilized || 0);
+  const settledSoFar = amountRefunded + amountUtilized;
+  const remaining = Math.max(0, Math.round((settlement.depositRefund - settledSoFar) * 100) / 100);
+  // Refund status: paid/utilized info is never reset by an amendment. A refund
+  // already settled keeps its money state; anything unpaid keeps its due state.
+  let refundStatus;
+  if (refundRow && refundRow.refund_status === 'cancelled_reinstated') {
+    refundStatus = 'cancelled_reinstated';
+  } else if (settlement.depositRefund <= 0 && settledSoFar <= 0) {
+    refundStatus = 'no_refund_due';
+  } else if (settledSoFar > 0 && remaining <= 0) {
+    refundStatus = 'refunded';
+  } else if (settledSoFar > 0) {
+    refundStatus = 'partially_refunded';
+  } else if (refundRow && ['pending', 'due_soon', 'due_today', 'overdue'].includes(refundRow.refund_status)) {
+    refundStatus = refundRow.refund_status;
+  } else {
+    refundStatus = 'pending';
+  }
+
+  let refundDueDate = null;
+  if (moveOutDate) {
+    const d = new Date(moveOutDate);
+    d.setDate(d.getDate() + 30);
+    refundDueDate = d.toISOString().slice(0, 10);
+  }
+
+  // ---- Transaction: invoice + refund + audit commit together ------------
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const run = (sql, p) => client.query(sql, p);
+
+    await run(
+      `UPDATE exit_invoices SET
+         lines = $2, deductions_total = $3,
+         rent_treatment = $4, rent_charged_amount = $5, pro_rated_days = $6,
+         outstanding_balance = $7, deposit_refund = $8, final_settlement = $9,
+         move_out_date = $10,
+         rent_treatment_reason = COALESCE($11, rent_treatment_reason),
+         settlement_decision_reason = COALESCE($12, settlement_decision_reason),
+         reason = COALESCE($13, reason),
+         updated_at = NOW()
+       WHERE id = $1`,
+      [
+        id, JSON.stringify(lines), linesTotal,
+        rentTreatment, settlement.rentCharged, proRatedDays,
+        Number(settlement.outstanding.toFixed(2)),
+        Number(settlement.depositRefund.toFixed(2)),
+        Number(settlement.finalSettlement.toFixed(2)),
+        moveOutDate,
+        patch.rent_treatment_reason != null ? patch.rent_treatment_reason : null,
+        patch.settlement_decision_reason != null ? patch.settlement_decision_reason : null,
+        patch.reason != null ? patch.reason : null,
+      ]
+    );
+
+    // Synchronize the linked deposit refund record. amount_refunded and the
+    // payment references/receipts are preserved exactly — only the computed
+    // figures are recalculated (no duplicate refund can ever be created).
+    await run(
+      `INSERT INTO deposit_refunds
+        (tenant_code, exit_invoice_id, archive_id, deposit_amount, deposit_paid, deductions_total,
+         deposit_applied_to_rent, deposit_applied_to_deductions, refundable_amount,
+         amount_refunded, amount_utilized, remaining_amount, exit_date, refund_due_date, refund_status, created_by)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+       ON CONFLICT (exit_invoice_id) DO UPDATE SET
+         deposit_amount = EXCLUDED.deposit_amount, deposit_paid = EXCLUDED.deposit_paid,
+         deductions_total = EXCLUDED.deductions_total,
+         deposit_applied_to_rent = EXCLUDED.deposit_applied_to_rent,
+         deposit_applied_to_deductions = EXCLUDED.deposit_applied_to_deductions,
+         refundable_amount = EXCLUDED.refundable_amount,
+         amount_refunded = deposit_refunds.amount_refunded,
+         amount_utilized = deposit_refunds.amount_utilized,
+         remaining_amount = EXCLUDED.remaining_amount,
+         exit_date = EXCLUDED.exit_date, refund_due_date = EXCLUDED.refund_due_date,
+         refund_status = EXCLUDED.refund_status,
+         updated_at = NOW()`,
+      [
+        existing.tenant_code, Number(id), existing.archive_id || null,
+        Number(existing.deposit_amount || 0), Number(existing.deposit_paid || 0),
+        linesTotal, 0, 0,
+        Number(settlement.depositRefund.toFixed(2)),
+        amountRefunded, amountUtilized, remaining,
+        moveOutDate, refundDueDate, refundStatus, actor || null,
+      ]
+    );
+
+    const refundAfter = await run(`SELECT id FROM deposit_refunds WHERE exit_invoice_id = $1`, [id]);
+
+    // Audit trail: original figures, amended figures, date, responsible user.
+    await run(
+      `INSERT INTO audit_log (actor, action, entity_type, entity_id, details)
+       VALUES ($1, 'exit_settlement_amended', 'exit_invoice', $2, $3)`,
+      [
+        actor || null,
+        String(id),
+        JSON.stringify({
+          exit_number: existing.exit_number,
+          tenant_code: existing.tenant_code,
+          deposit_refund_id: refundAfter.rows[0] ? refundAfter.rows[0].id : null,
+          reason: patch.reason || null,
+          original: originalFigures,
+          amended: amendedFigures,
+        }),
+      ]
+    );
+
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+
+  const invoice = await getExitInvoice(id);
+  const refundId = refundRow ? refundRow.id : (await getDepositRefundByExitInvoice(Number(id)))?.id;
+  const refund = refundId ? await getDepositRefund(refundId) : null;
+  return { exit_invoice: invoice, refund };
+}
+
+function rentTreatmentOf(s) {
+  return s.rent_treatment || 'full_month';
+}
+
+/**
+ * CANCEL EXIT / REINSTATE TENANCY: nullify a cancelled exit settlement.
+ * The finalized exit invoice is preserved forever as a record, but from the
+ * moment the exit is cancelled its settlement — the final rent charged and
+ * EVERY exit deduction — is VOID: it never counts in expected/collected
+ * reports and can never be charged to the tenant again. Idempotent.
+ */
+async function cancelExitSettlement(exitInvoiceId, { reason, actor } = {}) {
+  const existing = await getExitInvoice(exitInvoiceId);
+  if (!existing) return { error: 'Exit invoice not found', code: 'NOT_FOUND' };
+  if (existing.exit_cancelled_at) {
+    return { exit_invoice: existing, already_cancelled: true };
+  }
+  // Every deduction line entered under this settlement (rent, repairs,
+  // cleaning, penalties, other charges) becomes NULL AND VOID — marked void
+  // with the amount kept purely as history.
+  const voidedLines = (Array.isArray(existing.lines) ? existing.lines : []).map((l) => ({
+    ...l,
+    voided: true,
+    voided_at: new Date().toISOString(),
+    voided_by: actor || null,
+  }));
+  await query(
+    `UPDATE exit_invoices
+        SET exit_cancelled_at = NOW(), exit_cancelled_by = $2, exit_cancelled_reason = $3,
+            lines = $4, updated_at = NOW()
+      WHERE id = $1`,
+    [exitInvoiceId, actor || null, reason || null, JSON.stringify(voidedLines)]
+  );
+  return { exit_invoice: await getExitInvoice(exitInvoiceId), already_cancelled: false };
 }
 
 // ---- Tenancy archive -------------------------------------------------------
@@ -7762,6 +8193,10 @@ async function getTenancyPaymentHistory(archiveId) {
     ? Number(refundRow.amount_refunded || 0)
     : 0;
   const depositDeductions = exitInv ? Number(exitInv.deductions_total || 0) : 0;
+  // FULL DEPOSIT RESTORATION: when the exit was cancelled and the tenancy
+  // reinstated, every exit deduction is VOID — the figure stays as history
+  // but is flagged so no surface can present it as a live reduction.
+  const depositDeductionsVoided = !!(refundRow && refundRow.refund_status === 'cancelled_reinstated');
 
   return {
     tenancy: {
@@ -7799,6 +8234,7 @@ async function getTenancyPaymentHistory(archiveId) {
       total_other_paid: Math.round(totals.other_paid),
       deposit_paid: depositPaid,
       deposit_deductions: depositDeductions,
+      deposit_deductions_voided: depositDeductionsVoided,
       deposit_refundable: depositRefundable,
       deposit_refunded: depositRefunded,
       final_outstanding: exitInv ? Number(exitInv.outstanding_balance || 0) : Math.max(0, Math.round(balance)),
@@ -8080,6 +8516,26 @@ async function recordNoticeToVacate(tenantCode, date, reason = null) {
 // DEPOSIT REFUNDS
 // ============================================================
 
+/**
+ * The ORIGINAL deposit payment identity (transaction code, receipt number,
+ * payment date, amount) — permanently linked to the TENANT, never to a unit.
+ * The payment row keeps its original tenant_code / receipt / reference /
+ * date / amount forever; after an exit cancellation, deposit restoration or
+ * unit transfer only the ALLOCATION columns move. Lookup rule: rows currently
+ * allocated to this tenant, plus plain rows recorded under their code.
+ */
+async function getDepositPaymentFor(tenantCode) {
+  const res = await query(
+    `SELECT *, payment_date::text AS payment_date_text FROM payments
+      WHERE payment_type = 'deposit'
+        AND (allocation_tenant_code = $1 OR (tenant_code = $1 AND allocation_tenant_code IS NULL))
+      ORDER BY (tenant_code = $1) DESC, payment_date ASC, id ASC
+      LIMIT 1`,
+    [tenantCode]
+  );
+  return res.rows[0] || null;
+}
+
 async function listDepositRefunds({ status, tenant, house, search, sort, limit = 100, offset = 0 } = {}) {
   const conditions = [];
   const params = [];
@@ -8098,7 +8554,15 @@ async function listDepositRefunds({ status, tenant, house, search, sort, limit =
 }
 
 async function getDepositRefund(id) {
-  const res = await query(`SELECT dr.*, t.name AS tenant_name, t.phone_number AS tenant_phone, t.national_id AS tenant_national_id, ei.exit_number, ei.house_paybill_number, ei.unit_label, ei.property_name, ei.deposit_amount AS ei_deposit_amount, ei.deposit_paid AS ei_deposit_paid, ei.deductions_total AS ei_deductions_total, ei.deposit_refund AS ei_deposit_refund, ei.outstanding_balance AS ei_outstanding_balance, ei.final_settlement AS ei_final_settlement, ei.lines AS ei_lines, ei.move_out_date AS ei_move_out_date, ei.deposit_treatment, ei.deposit_applied_to_rent AS ei_dep_applied_rent, ei.deposit_applied_to_deductions AS ei_dep_applied_ded, ei.rent_treatment, ei.rent_charged_amount, ei.pro_rated_days FROM deposit_refunds dr LEFT JOIN tenants t ON t.tenant_code = dr.tenant_code LEFT JOIN exit_invoices ei ON ei.id = dr.exit_invoice_id WHERE dr.id = $1`, [id]);
+  // ORIGINAL deposit payment identity (transaction code / receipt / date /
+  // amount) — linked to the TENANT via the allocation columns so it follows
+  // them across exit cancellations, restorations and unit transfers.
+  const depWhere = `mp.payment_type = 'deposit' AND (
+        mp.reinstatement_id IN (SELECT r.id FROM deposit_reinstatements r WHERE r.deposit_refund_id = dr.id)
+        OR (mp.tenant_code = dr.tenant_code AND mp.allocation_tenant_code IS NULL)
+      )`;
+  const depOrder = `ORDER BY (mp.reinstatement_id IS NOT NULL) DESC, mp.payment_date ASC, mp.id ASC LIMIT 1`;
+  const res = await query(`SELECT dr.*, t.name AS tenant_name, t.phone_number AS tenant_phone, t.national_id AS tenant_national_id, ei.exit_number, ei.house_paybill_number, ei.unit_label, ei.property_name, ei.deposit_amount AS ei_deposit_amount, ei.deposit_paid AS ei_deposit_paid, ei.deductions_total AS ei_deductions_total, ei.deposit_refund AS ei_deposit_refund, ei.outstanding_balance AS ei_outstanding_balance, ei.final_settlement AS ei_final_settlement, ei.lines AS ei_lines, ei.move_out_date AS ei_move_out_date, ei.deposit_treatment, ei.deposit_applied_to_rent AS ei_dep_applied_rent, ei.deposit_applied_to_deductions AS ei_dep_applied_ded, ei.rent_treatment, ei.rent_charged_amount, ei.pro_rated_days, (SELECT mp.mpesa_reference FROM payments mp WHERE ${depWhere} ${depOrder}) AS deposit_payment_reference, (SELECT mp.receipt_number FROM payments mp WHERE ${depWhere} ${depOrder}) AS deposit_payment_receipt, (SELECT mp.payment_date::text FROM payments mp WHERE ${depWhere} ${depOrder}) AS deposit_payment_date, (SELECT mp.amount FROM payments mp WHERE ${depWhere} ${depOrder}) AS deposit_payment_amount FROM deposit_refunds dr LEFT JOIN tenants t ON t.tenant_code = dr.tenant_code LEFT JOIN exit_invoices ei ON ei.id = dr.exit_invoice_id WHERE dr.id = $1`, [id]);
   return res.rows[0] || null;
 }
 
@@ -8120,18 +8584,31 @@ async function updateDepositRefund(id, patch) {
 async function recordDepositRefund(id, { amount, paymentMethod, transactionReference, refundDate, refundTime, remarks, actor }) {
   const existing = await getDepositRefund(id);
   if (!existing) return { error: 'Deposit refund record not found' };
+  if (existing.refund_status === 'cancelled_reinstated') {
+    return { error: 'This refund was cancelled and the deposit reinstated. It cannot receive refund payments.', code: 'REFUND_CANCELLED' };
+  }
+  const increment = Math.round(Number(amount || 0) * 100) / 100;
+  if (!(increment > 0)) return { error: 'Refund amount must be greater than zero.', code: 'INVALID_AMOUNT' };
+  // Duplicate refund prevention: the same transaction reference can never be
+  // recorded twice on the same refund record.
+  const ref = transactionReference != null ? String(transactionReference).trim() : '';
+  if (ref && existing.transaction_reference && String(existing.transaction_reference).trim() === ref) {
+    return { error: `Duplicate refund refused: transaction reference "${ref}" is already recorded on this refund.`, code: 'DUPLICATE_REFUND' };
+  }
   const refundable = Number(existing.refundable_amount || 0);
   const previouslyRefunded = Number(existing.amount_refunded || 0);
-  const newTotal = previouslyRefunded + Number(amount || 0);
-  if (newTotal > refundable) return { error: `Refund amount exceeds outstanding balance. Outstanding: ${refundable - previouslyRefunded}` };
-  const remaining = refundable - newTotal;
+  // Availability accounts for UTILIZED amounts too — a utilized refund can
+  // never be paid out again (no double disbursement of the same balance).
+  const utilized = Number(existing.amount_utilized || 0);
+  const newTotal = previouslyRefunded + increment;
+  if (newTotal + utilized > refundable) return { error: `Refund amount exceeds outstanding balance. Outstanding: ${Math.max(0, refundable - previouslyRefunded - utilized)}` };
+  const remaining = Math.max(0, r2(refundable - newTotal - utilized));
   const status = remaining <= 0 ? 'refunded' : 'partially_refunded';
   const updated = await updateDepositRefund(id, { refund_status: status, amount_refunded: newTotal, remaining_amount: remaining, payment_method: paymentMethod || null, transaction_reference: transactionReference || null, refund_date: refundDate || new Date().toISOString().slice(0, 10), refund_time: refundTime || new Date().toISOString().slice(11, 19), remarks: remarks || null, refunded_by: actor || null });
 
   // Double-entry: refund paid = deposit liability DOWN, cash DOWN — never an
   // operating expense (proposal §9/§27). Idempotent per cumulative total.
   try {
-    const increment = Math.round(Number(amount || 0) * 100) / 100;
     if (increment > 0 && updated && !updated.error) {
       const rd = String(refundDate || new Date().toISOString().slice(0, 10)).slice(0, 10);
       await require('../services/journal').postJournal({
@@ -8154,7 +8631,7 @@ async function recordDepositRefund(id, { amount, paymentMethod, transactionRefer
 }
 
 async function getDepositRefundSummary() {
-  const res = await query(`SELECT refund_status, COUNT(*)::int AS count, COALESCE(SUM(refundable_amount), 0)::numeric AS total_amount, COALESCE(SUM(amount_refunded), 0)::numeric AS total_refunded FROM deposit_refunds GROUP BY refund_status`);
+  const res = await query(`SELECT refund_status, COUNT(*)::int AS count, COALESCE(SUM(refundable_amount), 0)::numeric AS total_amount, COALESCE(SUM(amount_refunded), 0)::numeric AS total_refunded, COALESCE(SUM(amount_utilized), 0)::numeric AS total_utilized FROM deposit_refunds GROUP BY refund_status`);
   const summary = { pending: 0, due_soon: 0, due_today: 0, overdue: 0, refunded: 0, partially_refunded: 0, no_refund_due: 0, pending_amount: 0, due_soon_amount: 0, due_today_amount: 0, overdue_amount: 0, refunded_amount: 0, outstanding_amount: 0 };
   for (const r of res.rows) {
     const s = r.refund_status; summary[s] = r.count;
@@ -8163,7 +8640,7 @@ async function getDepositRefundSummary() {
     if (s === 'due_today') summary.due_today_amount = Number(r.total_amount);
     if (s === 'overdue') summary.overdue_amount = Number(r.total_amount);
     if (s === 'refunded') summary.refunded_amount = Number(r.total_refunded);
-    if (['pending', 'due_soon', 'due_today', 'overdue', 'partially_refunded'].includes(s)) summary.outstanding_amount += Number(r.total_amount) - Number(r.total_refunded);
+    if (['pending', 'due_soon', 'due_today', 'overdue', 'partially_refunded'].includes(s)) summary.outstanding_amount += Number(r.total_amount) - Number(r.total_refunded) - Number(r.total_utilized);
   }
   return summary;
 }
@@ -8172,6 +8649,485 @@ async function createDepositRefund(data) {
   const res = await query(`INSERT INTO deposit_refunds (tenant_code, exit_invoice_id, archive_id, deposit_amount, deposit_paid, deductions_total, deposit_applied_to_rent, deposit_applied_to_deductions, refundable_amount, remaining_amount, exit_date, refund_due_date, refund_status, created_by) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) ON CONFLICT (exit_invoice_id) DO UPDATE SET refundable_amount = EXCLUDED.refundable_amount, remaining_amount = EXCLUDED.remaining_amount, updated_at = NOW() RETURNING *`,
     [data.tenant_code, data.exit_invoice_id, data.archive_id || null, data.deposit_amount || 0, data.deposit_paid || 0, data.deductions_total || 0, data.deposit_applied_to_rent || 0, data.deposit_applied_to_deductions || 0, data.refundable_amount || 0, data.remaining_amount || data.refundable_amount || 0, data.exit_date || null, data.refund_due_date || null, data.refund_status || 'pending', data.created_by || null]);
   return res.rows[0];
+}
+
+// ============================================================
+// DEPOSIT REFUND UTILIZATION (on another unit)
+// ============================================================
+// An authorized, management-approved ALLOCATION of a finalized deposit
+// refund's available balance to charges on ANY unit in the system. It
+// follows the EXISTING payment allocation rules (approvePayment chain:
+// agreement -> arrears -> penalties -> maintenance -> garbage -> other ->
+// water -> current-month rent -> deposit) but is NEVER recorded as a cash,
+// M-Pesa or bank payment: it carries its own unique internal reference
+// (GEHPM-DRU) and preserves the original deposit reference / payment date
+// separately. Ordinary payments, exit processing, refund calculations and
+// reconciliation workflows are untouched.
+
+const r2 = (n) => Math.round(Number(n || 0) * 100) / 100;
+
+function refundAvailableAmount(refund) {
+  return Math.max(0, r2(
+    Number(refund.refundable_amount || 0) - Number(refund.amount_refunded || 0) - Number(refund.amount_utilized || 0)
+  ));
+}
+
+// pg DATE columns arrive as local Date objects — normalise to YYYY-MM-DD.
+function localDate(d) {
+  return (d instanceof Date && !isNaN(d))
+    ? `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+    : (d ? String(d).slice(0, 10) : null);
+}
+
+// Ordered outstanding charges of a destination tenant — the same chain the
+// payment allocation uses. Used for the charge display AND the no-advance
+// validation (allocation can never exceed actual outstanding charges).
+async function utilizationChargeChain(tenant, run) {
+  const rentAmount = Number(tenant.rent_amount || 0);
+  const rentPaidThisMonth = Number(tenant.rent_paid_this_month || 0);
+  const remainingRentForMonth = Math.max(0, rentAmount - rentPaidThisMonth);
+  const garbageShortfall = Math.max(0, Number(tenant.garbage_fee_amount || 0) - Number(tenant.garbage_fee_paid || 0));
+  const waterShortfall = Math.max(0, Number(tenant.water_charge_amount || 0) - Number(tenant.water_charge_paid || 0));
+  const agreementOutstanding = Math.max(0, Number(tenant.agreement_outstanding || 0));
+  const depositShortfall = Math.max(0, Number(tenant.deposit_amount || 0) - Number(tenant.deposit_paid || 0));
+
+  const penalties = await listPendingPenalties(tenant.tenant_code, 'penalty', run);
+  const maintenance = await listPendingPenalties(tenant.tenant_code, 'maintenance', run);
+  const others = await listPendingPenalties(tenant.tenant_code, 'other', run);
+  const waterRows = await listOutstandingWaterInvoices(tenant.tenant_code, run);
+  const meteredWater = waterRows.reduce((s, w) => s + Number(w.payable || w.total_amount || 0), 0);
+
+  return {
+    agreement: agreementOutstanding,
+    arrears: Math.max(0, Number(tenant.arrears || 0)),
+    penalties, maintenance, others,
+    garbage: garbageShortfall,
+    waterFlat: waterShortfall,
+    waterRows, meteredWater,
+    rentDue: remainingRentForMonth,
+    depositShortfall,
+    total: r2(agreementOutstanding + Math.max(0, Number(tenant.arrears || 0))
+      + penalties.reduce((s, p) => s + Number(p.amount || 0), 0)
+      + maintenance.reduce((s, p) => s + Number(p.amount || 0), 0)
+      + others.reduce((s, p) => s + Number(p.amount || 0), 0)
+      + garbageShortfall + waterShortfall + meteredWater
+      + remainingRentForMonth + depositShortfall),
+  };
+}
+
+// The allocation itself — EXACTLY the existing payment chain. apply=false
+// previews (no writes), apply=true settles (tenant columns + invoice rows).
+async function utilizationAllocation(tenant, amount, run, { apply = false } = {}) {
+  const chain = await utilizationChargeChain(tenant, run);
+  let remaining = r2(amount);
+  const rows = [];
+  const take = (charge, amountSettled) => {
+    if (amountSettled > 0) {
+      rows.push({
+        charge_type: charge.charge_type,
+        charge_id: charge.charge_id ?? null,
+        reference: charge.reference ?? null,
+        description: charge.description,
+        charge_before: r2(charge.charge_before),
+        amount: r2(amountSettled),
+      });
+      remaining = r2(remaining - amountSettled);
+    }
+  };
+  const settlePenalties = async (list, chargeType, label) => {
+    for (const p of list) {
+      if (remaining <= 0) break;
+      const owed = Number(p.amount || 0);
+      const settle = Math.min(owed, remaining);
+      if (settle <= 0) continue;
+      if (apply && settle >= owed) {
+        await runOrQuery(run,
+          `UPDATE penalties SET status = 'Paid', paid_date = CURRENT_DATE, updated_at = NOW() WHERE id = $1`,
+          [p.id]);
+        if (chargeType === 'maintenance_charge') {
+          await runOrQuery(run,
+            `UPDATE maintenance_charges SET recovery_status = 'Paid', amount_recovered = total_cost, updated_at = NOW()
+              WHERE penalty_id = $1 AND recovery_status != 'Paid'`,
+            [p.id]).catch(() => {});
+        }
+      }
+      take({ charge_type: chargeType, charge_id: p.id, reference: p.invoice_number || null, description: p.description || label, charge_before: owed }, settle);
+    }
+  };
+
+  // 0) Tenancy agreement fee
+  if (chain.agreement > 0 && remaining > 0) {
+    take({ charge_type: 'agreement', description: 'Tenancy agreement fee', charge_before: chain.agreement }, Math.min(chain.agreement, remaining));
+  }
+  // 1) Opening balances / arrears
+  if (chain.arrears > 0 && remaining > 0) take({ charge_type: 'arrears', description: 'Opening arrears / balance brought forward', charge_before: chain.arrears }, Math.min(chain.arrears, remaining));
+  // 2) Penalties (oldest first)  3) Maintenance invoices  5) Other charges
+  await settlePenalties(chain.penalties, 'penalty', 'Penalty');
+  await settlePenalties(chain.maintenance, 'maintenance_charge', 'Maintenance charge');
+  // 4) Garbage fee
+  if (chain.garbage > 0 && remaining > 0) take({ charge_type: 'garbage', description: 'Garbage collection fee', charge_before: chain.garbage }, Math.min(chain.garbage, remaining));
+  await settlePenalties(chain.others, 'other_charge', 'Other charge');
+  // 6) Water (flat first, then metered invoices oldest first)
+  if (remaining > 0 && (chain.waterFlat > 0 || chain.meteredWater > 0)) {
+    const waterBudget = Math.min(r2(chain.waterFlat + chain.meteredWater), remaining);
+    const flatSettled = Math.min(chain.waterFlat, waterBudget);
+    if (flatSettled > 0) take({ charge_type: 'water', description: 'Water charge (flat)', charge_before: chain.waterFlat }, flatSettled);
+    let invSettled = r2(waterBudget - flatSettled);
+    for (const w of chain.waterRows) {
+      if (invSettled <= 0) break;
+      const owed = Number(w.payable || w.total_amount || 0);
+      const settle = Math.min(owed, invSettled);
+      if (settle <= 0) continue;
+      if (apply && settle >= owed) {
+        await runOrQuery(run, `UPDATE water_invoices SET status = 'Paid', updated_at = NOW() WHERE id = $1`, [w.id]);
+      }
+      take({ charge_type: 'water_invoice', charge_id: w.id, reference: w.wtr_number || null, description: `Water invoice ${w.wtr_number || ''} (${String(w.billing_month || '').slice(0, 7)})`.trim(), charge_before: owed }, settle);
+      invSettled = r2(invSettled - settle);
+    }
+  }
+  // 7) Current month rent
+  if (chain.rentDue > 0 && remaining > 0) take({ charge_type: 'rent', description: `Current billing cycle rent (${new Date().toISOString().slice(0, 7)})`, charge_before: chain.rentDue }, Math.min(chain.rentDue, remaining));
+  // 8) Deposit shortfall (applicable charge, last before end — utilization
+  //    can never create an artificial advance)
+  if (chain.depositShortfall > 0 && remaining > 0) take({ charge_type: 'deposit', description: 'Deposit shortfall', charge_before: chain.depositShortfall }, Math.min(chain.depositShortfall, remaining));
+
+  // Apply the aggregate column updates exactly like the payment path
+  if (apply && rows.length) {
+    const sum = (t) => r2(rows.filter((x) => x.charge_type === t).reduce((s, x) => s + x.amount, 0));
+    const arrearsSettled = sum('arrears');
+    const garbageSettled = sum('garbage');
+    const waterSettled = sum('water');
+    const rentSettled = sum('rent');
+    const depositSettled = sum('deposit');
+    const agreementSettled = sum('agreement');
+    await runOrQuery(run,
+      `UPDATE tenants SET
+          arrears = GREATEST(0, COALESCE(arrears, 0) - $2),
+          garbage_fee_paid = LEAST(COALESCE(garbage_fee_amount, 0), COALESCE(garbage_fee_paid, 0) + $3),
+          water_charge_paid = LEAST(COALESCE(water_charge_amount, 0), COALESCE(water_charge_paid, 0) + $4),
+          rent_paid_this_month = COALESCE(rent_paid_this_month, 0) + $5,
+          deposit_paid = LEAST(COALESCE(deposit_amount, 0), COALESCE(deposit_paid, 0) + $6),
+          agreement_outstanding = GREATEST(0, COALESCE(agreement_outstanding, 0) - $7),
+          agreement_paid = COALESCE(agreement_paid, 0) + $7,
+          updated_at = NOW()
+        WHERE tenant_code = $1`,
+      [tenant.tenant_code, arrearsSettled, garbageSettled, waterSettled, rentSettled, depositSettled, agreementSettled]);
+  }
+
+  return {
+    allocation: rows,
+    amount_applied: r2(Number(amount) - remaining),
+    unallocated: remaining,
+    outstanding_total: chain.total,
+  };
+}
+
+// Pre-approval quote (requirement 5): original refundable, amount utilized,
+// allocation per charge, destination unit, remaining destination balance,
+// remaining refundable balance — with all safety validations.
+async function previewDepositRefundUtilization(refundId, destinations = [], options = {}) {
+  const refund = await getDepositRefund(refundId);
+  if (!refund) return { error: 'Deposit refund record not found', code: 'NOT_FOUND' };
+  if (refund.refund_status === 'cancelled_reinstated') {
+    return { error: 'This refund was cancelled and the deposit reinstated — there is no refund balance to utilize.', code: 'REFUND_CANCELLED' };
+  }
+  const available = refundAvailableAmount(refund);
+  const list = Array.isArray(destinations) ? destinations : [];
+  if (!list.length) return { error: 'At least one destination unit is required', code: 'VALIDATION' };
+
+  let totalRequested = 0;
+  for (const d of list) totalRequested = r2(totalRequested + Number(d.amount || 0));
+  if (totalRequested > available) {
+    return {
+      error: `Total utilization (KES ${totalRequested}) exceeds the available refund (KES ${available}).`,
+      code: 'ABOVE_AVAILABLE_REFUND',
+    };
+  }
+  const out = [];
+  for (const d of list) {
+    const amount = r2(Number(d.amount || 0));
+    if (!(amount > 0)) return { error: `Utilized amount for ${d.tenant_code || 'a destination'} must be greater than zero`, code: 'VALIDATION' };
+    const tenant = await getTenant(String(d.tenant_code || ''));
+    if (!tenant) return { error: `Destination tenant ${d.tenant_code} not found`, code: 'DESTINATION_NOT_FOUND' };
+    if (options.activeOnly) {
+      const status = String(tenant.status || '').toLowerCase();
+      if (!['active', 'paid', 'partially paid', 'overdue'].includes(status)) {
+        return {
+          error: `${tenant.tenant_code} is not an ACTIVE tenancy (status: ${tenant.status || 'unknown'}). Deposits may only be utilised against active tenancies.`,
+          code: 'DESTINATION_NOT_ACTIVE',
+        };
+      }
+    }
+    const sim = await utilizationAllocation(tenant, amount, null, { apply: false });
+    if (amount > sim.outstanding_total) {
+      return {
+        error: `Allocation of KES ${amount} to ${tenant.tenant_code} exceeds its actual outstanding charges (KES ${sim.outstanding_total}). No artificial advances are created.`,
+        code: 'ABOVE_OUTSTANDING',
+      };
+    }
+    const chain = await utilizationChargeChain(tenant, null);
+    out.push({
+      tenant_code: tenant.tenant_code,
+      tenant_name: tenant.name,
+      house_paybill: tenant.house_id || null,
+      property_name: tenant.property_name || null,
+      unit: tenant.unit_label || tenant.tenant_code,
+      account_balance: r2(Number(tenant.credit_balance || 0)),
+      amount_utilized: amount,
+      charges: {
+        arrears: chain.arrears,
+        rent_due: chain.rentDue,
+        garbage: chain.garbage,
+        water: r2(chain.waterFlat + chain.meteredWater),
+        penalties: chain.penalties.reduce((s, p) => s + Number(p.amount || 0), 0),
+        maintenance: chain.maintenance.reduce((s, p) => s + Number(p.amount || 0), 0),
+        other: chain.others.reduce((s, p) => s + Number(p.amount || 0), 0),
+        agreement: chain.agreement,
+        deposit_shortfall: chain.depositShortfall,
+        total: chain.total,
+      },
+      allocation: sim.allocation,
+      previous_outstanding: chain.total,
+      remaining_destination_balance: r2(sim.outstanding_total - amount),
+    });
+  }
+  return {
+    refund: {
+      id: refund.id,
+      tenant_code: refund.tenant_code,
+      tenant_name: refund.tenant_name,
+      exit_number: refund.exit_number,
+      source_unit: refund.unit_label || refund.tenant_code,
+      refundable_amount: r2(refund.refundable_amount),
+      amount_refunded: r2(refund.amount_refunded),
+      amount_utilized: r2(refund.amount_utilized),
+      available,
+    },
+    destinations: out,
+    total_utilized: totalRequested,
+    remaining_refundable_balance: r2(available - totalRequested),
+  };
+}
+
+// Apply (approve) the utilization. One record per destination unit; the
+// original deposit reference/payment date are preserved separately from the
+// new internal reference/utilization date. NO payment row is ever created.
+async function applyDepositRefundUtilization(refundId, {
+  destinations,
+  owner_authorization,
+  management_authorization,
+  approved_by,
+  notes,
+  utilization_date,
+  settlement_mode = 'deposit_refund_utilization',
+  idempotency_key = null,
+} = {}, actor = null) {
+  const refund = await getDepositRefund(refundId);
+  if (!refund) return { error: 'Deposit refund record not found', code: 'NOT_FOUND' };
+  if (refund.refund_status === 'cancelled_reinstated') {
+    return { error: 'This refund was cancelled and the deposit reinstated — there is no refund balance to utilize.', code: 'REFUND_CANCELLED' };
+  }
+  const isSecurityDepositUtilization = settlement_mode === 'security_deposit_utilization';
+  const authorization = (isSecurityDepositUtilization ? management_authorization : owner_authorization) || owner_authorization;
+  if (!authorization || !String(authorization).trim()) {
+    return isSecurityDepositUtilization
+      ? { error: 'Management authorization is required', code: 'OWNER_AUTHORIZATION_REQUIRED' }
+      : { error: 'Authorization from the original refund owner is required', code: 'OWNER_AUTHORIZATION_REQUIRED' };
+  }
+  const approver = approved_by || actor || null;
+  if (!approver) return { error: 'Management approval (approved_by) is required', code: 'APPROVAL_REQUIRED' };
+
+  const effectiveIdempotencyKey = idempotency_key || (isSecurityDepositUtilization
+    ? `sdu:${refundId}:${JSON.stringify(destinations || [])}:${utilization_date || ''}:${approver || ''}`
+    : null);
+  if (effectiveIdempotencyKey) {
+    const dup = await query(
+      `SELECT id, utilization_ref FROM deposit_refund_utilizations WHERE idempotency_key = $1 LIMIT 1`,
+      [String(effectiveIdempotencyKey)]
+    );
+    if (dup.rows[0]) {
+      return {
+        error: `Duplicate utilization request — already recorded as ${dup.rows[0].utilization_ref}.`,
+        code: 'DUPLICATE_UTILIZATION',
+      };
+    }
+  }
+
+  const quote = await previewDepositRefundUtilization(refundId, destinations, { activeOnly: isSecurityDepositUtilization });
+  if (quote.error) return quote;
+
+  const availableAfter = r2(Number(quote.refund.available || 0) - Number(quote.total_utilized || 0));
+  const settlementStatus = availableAfter <= 0 ? 'CLOSED – FULLY SETTLED' : 'PARTIALLY SETTLED';
+
+  // Preserved original deposit identity (M-Pesa/bank reference + date) —
+  // stored separately from the internal utilization reference/date.
+  const depPay = await getDepositPaymentFor(refund.tenant_code).catch(() => null);
+  const utilDate = (utilization_date || new Date().toISOString().slice(0, 10)).slice(0, 10);
+
+  const created = [];
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const run = (sql, p) => client.query(sql, p);
+
+    let batchRef = null;
+    for (const d of quote.destinations) {
+      const tenant = await getTenant(d.tenant_code, run);
+      const sim = await utilizationAllocation(tenant, d.amount_utilized, run, { apply: true });
+      const ref = await nextCounterNumber('invoice_counters', 'GEHPM-DRU');
+      if (!batchRef) batchRef = ref;
+      const ins = await run(
+        `INSERT INTO deposit_refund_utilizations
+          (utilization_ref, batch_ref, deposit_refund_id, exit_invoice_id, exit_number,
+           original_tenant_code, source_house_paybill, source_unit,
+           destination_tenant_code, destination_house_paybill, destination_unit,
+           amount_utilized, allocation_breakdown, utilization_date,
+           owner_authorization, approved_by, notes,
+           original_deposit_reference, original_deposit_receipt, original_deposit_date,
+           previous_outstanding, remaining_outstanding, settlement_mode, settlement_label, idempotency_key)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25)
+         RETURNING *`,
+        [
+          ref, batchRef, Number(refundId), refund.exit_invoice_id || null, refund.exit_number || null,
+          refund.tenant_code, refund.house_paybill_number || null, refund.unit_label || refund.tenant_code,
+          d.tenant_code, d.house_paybill || null, d.unit || null,
+          d.amount_utilized, JSON.stringify(sim.allocation), utilDate,
+          String(authorization).trim(), approver, notes || null,
+          depPay ? depPay.mpesa_reference || null : null,
+          depPay ? depPay.receipt_number || null : null,
+          depPay && depPay.payment_date ? localDate(depPay.payment_date) : null,
+          d.previous_outstanding ?? null, d.remaining_destination_balance ?? null,
+          settlement_mode,
+          isSecurityDepositUtilization ? 'SECURITY DEPOSIT UTILIZATION' : 'DEPOSIT REFUND UTILIZATION',
+          effectiveIdempotencyKey ? String(effectiveIdempotencyKey) : null,
+        ]
+      );
+      created.push(ins.rows[0]);
+
+      await run(
+        `INSERT INTO audit_log (actor, action, entity_type, entity_id, details)
+         VALUES ($1, 'deposit_refund_utilized', 'deposit_refund', $2, $3)`,
+        [approver, String(refundId), JSON.stringify({
+          utilization_ref: ref,
+          original_refund_owner: refund.tenant_code,
+          source_unit: refund.unit_label || refund.tenant_code,
+          destination_unit: d.unit,
+          receiving_tenant: d.tenant_code,
+          exit_invoice_reference: refund.exit_number,
+          amount_utilized: d.amount_utilized,
+          allocation_breakdown: sim.allocation,
+          utilization_date: utilDate,
+          owner_authorization: String(authorization).trim(),
+          management_authorization: isSecurityDepositUtilization ? String(authorization).trim() : null,
+          approved_by: approver,
+          settlement_mode: settlement_mode,
+          settlement_label: isSecurityDepositUtilization ? 'REFUNDED – VIA DEPOSIT UTILIZATION' : 'DEPOSIT REFUND UTILIZATION',
+          settlement_status: isSecurityDepositUtilization ? settlementStatus : null,
+          previous_outstanding: d.previous_outstanding ?? null,
+          remaining_outstanding: d.remaining_destination_balance ?? null,
+          fully_settled: isSecurityDepositUtilization ? availableAfter <= 0 : null,
+          original_deposit_reference: depPay ? depPay.mpesa_reference || null : null,
+          original_deposit_date: depPay && depPay.payment_date ? localDate(depPay.payment_date) : null,
+        })]);
+    }
+
+    // The available refund shrinks by exactly what was utilized — the
+    // remaining balance stays available for utilization or refund.
+    const totalUtilized = quote.total_utilized;
+    const settlementRef = batchRef || (created[0] || {}).utilization_ref || null;
+    const refundFields = [
+      'amount_utilized = COALESCE(amount_utilized, 0) + $2',
+      'remaining_amount = GREATEST(0, refundable_amount - COALESCE(amount_refunded, 0) - COALESCE(amount_utilized, 0) - $2)',
+    ];
+    const refundParams = [Number(refundId), totalUtilized];
+    if (isSecurityDepositUtilization) {
+      refundFields.push(
+        'refund_status = $3',
+        'utilization_settlement_status = $4',
+        'utilization_settlement_ref = $5',
+        'utilization_settlement_date = $6',
+        "remarks = CONCAT_WS(E'\\n', COALESCE(remarks, ''), $7::text)"
+      );
+      refundParams.push(
+        availableAfter <= 0 ? 'refunded' : 'partially_refunded',
+        settlementStatus,
+        settlementRef,
+        utilDate,
+        `REFUNDED – VIA DEPOSIT UTILIZATION | Ref: ${settlementRef} | Date: ${utilDate} | Amount: KES ${totalUtilized} | ${settlementStatus}${availableAfter > 0 ? ` — remaining obligation KES ${availableAfter}` : ''}`
+      );
+    }
+    refundFields.push('updated_at = NOW()');
+    await run(`UPDATE deposit_refunds SET ${refundFields.join(', ')} WHERE id = $1`, refundParams);
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+  return {
+    utilizations: created,
+    refund: await getDepositRefund(refundId),
+    available_after: refundAvailableAmount(await getDepositRefund(refundId)),
+  };
+}
+
+async function getDepositRefundUtilization(id) {
+  const res = await query(`SELECT * FROM deposit_refund_utilizations WHERE id = $1`, [Number(id)]);
+  return res.rows[0] || null;
+}
+
+// Destination charge display (requirement 3): registered tenant + arrears,
+// current billing charges and other approved charges of any unit.
+async function getUtilizationChargeDisplay(tenantCode) {
+  const tenant = await getTenant(String(tenantCode || ''));
+  if (!tenant) return null;
+  const chain = await utilizationChargeChain(tenant, null);
+  return {
+    tenant_code: tenant.tenant_code,
+    tenant_name: tenant.name,
+    house_paybill: tenant.house_id || null,
+    property_name: tenant.property_name || null,
+    unit: tenant.unit_label || tenant.tenant_code,
+    account_balance: r2(Number(tenant.credit_balance || 0)),
+    charges: {
+      arrears: chain.arrears,
+      rent_due: chain.rentDue,
+      garbage: chain.garbage,
+      water: r2(chain.waterFlat + chain.meteredWater),
+      penalties: r2(chain.penalties.reduce((s, p) => s + Number(p.amount || 0), 0)),
+      maintenance: r2(chain.maintenance.reduce((s, p) => s + Number(p.amount || 0), 0)),
+      other: r2(chain.others.reduce((s, p) => s + Number(p.amount || 0), 0)),
+      agreement: chain.agreement,
+      deposit_shortfall: chain.depositShortfall,
+      total: chain.total,
+    },
+  };
+}
+
+async function linkDepositRefundUtilizationReceipt(id, documentId, receiptNumber = null) {
+  await query(
+    `UPDATE deposit_refund_utilizations
+        SET receipt_document_id = $2,
+            receipt_number = COALESCE($3, receipt_number)
+      WHERE id = $1`,
+    [Number(id), Number(documentId), receiptNumber || null]
+  );
+}
+
+async function listDepositRefundUtilizations({ refundId, tenantCode } = {}) {
+  const conditions = [];
+  const params = [];
+  let idx = 1;
+  if (refundId) { conditions.push(`deposit_refund_id = $${idx++}`); params.push(Number(refundId)); }
+  if (tenantCode) {
+    conditions.push(`(destination_tenant_code = $${idx} OR original_tenant_code = $${idx})`);
+    params.push(String(tenantCode));
+    idx++;
+  }
+  const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+  const res = await query(`SELECT * FROM deposit_refund_utilizations ${where} ORDER BY id DESC`, params);
+  return res.rows;
 }
 
 // ============================================================
@@ -9587,6 +10543,8 @@ module.exports = {
   listExitInvoices,
   updateExitInvoice,
   finalizeExitInvoice,
+  amendFinalizedExitInvoice,
+  cancelExitSettlement,
   deleteExitInvoice,
   archiveTenancy,
   getTenancyArchive,
@@ -9638,6 +10596,14 @@ module.exports = {
   getSalaryDeductionsForMonth,
   listDepositRefunds,
   getDepositRefund,
+  getDepositPaymentFor,
+  refundAvailableAmount,
+  previewDepositRefundUtilization,
+  applyDepositRefundUtilization,
+  getDepositRefundUtilization,
+  linkDepositRefundUtilizationReceipt,
+  getUtilizationChargeDisplay,
+  listDepositRefundUtilizations,
   getDepositRefundByExitInvoice,
   updateDepositRefund,
   recordDepositRefund,

@@ -32,6 +32,7 @@ async function loadRefund(id) {
 function isDisbursed(refund) {
   return ['refunded', 'partially_refunded'].includes(String(refund.refund_status || ''))
     || Number(refund.amount_refunded || 0) > 0
+    || Number(refund.amount_utilized || 0) > 0
     || !!refund.refund_date;
 }
 
@@ -110,7 +111,9 @@ async function eligibility(refundId) {
   if (existing) reason = 'This refund has already been cancelled / reinstated.';
   else if (!checks.finalized) reason = 'The exit invoice is not finalized.';
   else if (!checks.unpaid) reason = 'The refund has already been disbursed — use the separate claw-back process.';
-  else if (!payment) reason = 'Original deposit payment record not found.';
+  // NOTE: no separate deposit payment row is NOT a blocker — deposits are
+  // commonly recorded directly on the tenant account. The original payment
+  // is linked when one exists and never invented when it does not.
 
   return {
     eligible: !reason,
@@ -158,6 +161,10 @@ async function vacantUnits(housePaybill) {
   const rows = (await query(
     `SELECT tenant_code, unit_label, rent_amount, deposit_amount FROM tenants
       WHERE house_paybill_number = $1 AND COALESCE(status,'') = 'Vacant'
+        AND NOT EXISTS (
+          SELECT 1 FROM deposit_reinstatements r
+           WHERE r.new_tenant_code = tenants.tenant_code AND r.outcome = 'DEPOSIT_ONLY'
+        )
       ORDER BY tenant_code`,
     [housePaybill]
   )).rows;
@@ -184,6 +191,31 @@ async function listHousesForReassignment() {
   }
 }
 
+// All currently available units ACROSS the existing properties (vacant,
+// unreserved, unassigned) — the SELECT UNIT list for tenant reassignment.
+async function allVacantUnits() {
+  const houses = await listHousesForReassignment();
+  const out = [];
+  for (const h of houses) {
+    const hp = h.paybill_number || h.id;
+    if (!hp) continue;
+    try {
+      const { units } = await vacantUnits(String(hp));
+      for (const u of units) {
+        out.push({
+          house_paybill: String(hp),
+          house_name: h.house_name || null,
+          unit: u.unit,
+          unit_label: u.unit_label,
+          rent_amount: u.rent_amount,
+          deposit_amount: u.deposit_amount,
+        });
+      }
+    } catch (_) { /* property without units — skip */ }
+  }
+  return out;
+}
+
 async function cancelAndReinstate(refundId, { reason, mode, new_house_paybill, new_unit, actor }) {
   const { query } = require('../config/database');
   if (!reason || !String(reason).trim()) return { error: 'A cancellation reason is required', code: 'VALIDATION' };
@@ -195,13 +227,14 @@ async function cancelAndReinstate(refundId, { reason, mode, new_house_paybill, n
   const refund = await loadRefund(refundId);
   const archive = await findArchive(refund);
   const exitInv = refund.exit_invoice_id ? await store.getExitInvoice(refund.exit_invoice_id) : null;
-  const payment = await getPaymentRow((await findOriginalDepositPayment(refund, archive)).id);
+  const paymentRow = await findOriginalDepositPayment(refund, archive);
+  const payment = paymentRow ? await getPaymentRow(paymentRow.id) : null;
   const originalHouse = elig.original.house_paybill;
   const originalUnit = elig.original.unit;
   const origName = elig.original.tenant_name;
   const origPhone = archive?.phone_number || refund.tenant_phone || null;
   const origId = archive?.national_id || refund.tenant_national_id || null;
-  const restoredDeposit = round2(Number(refund.deposit_paid || payment.amount || 0));
+  const restoredDeposit = round2(Number(refund.deposit_paid || payment?.amount || 0));
 
   const effectiveMode = mode || (elig.unit_state === 'OCCUPIED_BY_OTHER' ? null : 'same_unit');
   if (!['same_unit', 'reassign', 'hold'].includes(effectiveMode || '')) {
@@ -236,10 +269,11 @@ async function cancelAndReinstate(refundId, { reason, mode, new_house_paybill, n
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)
        RETURNING *`,
       [Number(refundId), refund.exit_invoice_id || null, elig.exit.exit_number, archive?.id || null,
-        payment.id, refund.tenant_code, origName, originalHouse, originalUnit,
-        Number(payment.amount), payment.receipt_number || null, payment.mpesa_reference || null,
-        payment.payment_date ? localDate(payment.payment_date) : null,
-        payment.payment_mode || null,
+        payment ? payment.id : null, refund.tenant_code, origName, originalHouse, originalUnit,
+        payment ? Number(payment.amount) : restoredDeposit,
+        payment?.receipt_number || null, payment?.mpesa_reference || null,
+        payment?.payment_date ? localDate(payment.payment_date) : null,
+        payment?.payment_mode || null,
         effectiveMode === 'reassign' ? 'REASSIGNED' : effectiveMode === 'hold' ? 'DEPOSIT_ONLY' : 'REINSTATED_SAME_UNIT',
         effectiveMode === 'reassign' ? targetVacant.unit
           : effectiveMode === 'hold' ? `${refund.tenant_code}-R` : refund.tenant_code,
@@ -314,33 +348,67 @@ async function cancelAndReinstate(refundId, { reason, mode, new_house_paybill, n
 
   // ── Restore the ORIGINAL deposit on the ORIGINAL payment (never a new
   // payment, never a new reference): origin snapshot ONCE + allocation now.
-  const alloc = effectiveMode === 'reassign'
-    ? { house: new_house_paybill, unit: targetVacant.unit, code: tenantNow.tenant_code }
-    : effectiveMode === 'hold'
-      ? { house: null, unit: null, code: tenantNow.tenant_code }
-      : { house: originalHouse, unit: originalUnit, code: refund.tenant_code };
-  await query(
-    `UPDATE payments SET
-        origin_house_paybill = COALESCE(origin_house_paybill, $2),
-        origin_unit = COALESCE(origin_unit, $3),
-        origin_tenant_code = COALESCE(origin_tenant_code, $4),
-        allocation_house_paybill = $5, allocation_unit = $6,
-        allocation_tenant_code = $7, allocation_date = $8,
-        reinstatement_id = $9
-      WHERE id = $1`,
-    [payment.id, originalHouse, originalUnit, refund.tenant_code,
-      alloc.house, alloc.unit, alloc.code, today(), reinstatement.id]
-  );
+  // When the deposit lives only on the tenant account (no separate deposit
+  // payment row — the common case for imported records) nothing is invented:
+  // no payment row is created or altered, and the deposit is restored on the
+  // tenant record alone.
+  if (payment) {
+    const alloc = effectiveMode === 'reassign'
+      ? { house: new_house_paybill, unit: targetVacant.unit, code: tenantNow.tenant_code }
+      : effectiveMode === 'hold'
+        ? { house: null, unit: null, code: tenantNow.tenant_code }
+        : { house: originalHouse, unit: originalUnit, code: refund.tenant_code };
+    await query(
+      `UPDATE payments SET
+          origin_house_paybill = COALESCE(origin_house_paybill, $2),
+          origin_unit = COALESCE(origin_unit, $3),
+          origin_tenant_code = COALESCE(origin_tenant_code, $4),
+          allocation_house_paybill = $5, allocation_unit = $6,
+          allocation_tenant_code = $7, allocation_date = $8,
+          reinstatement_id = $9
+        WHERE id = $1`,
+      [payment.id, originalHouse, originalUnit, refund.tenant_code,
+        alloc.house, alloc.unit, alloc.code, today(), reinstatement.id]
+    );
+  }
 
   // ── Refund record: cancelled / reinstated (nothing deleted) ──────────────
+  // FULL DEPOSIT RESTORATION (Phase 3): the deposit side of the record now
+  // reflects the restoration — the FULL original deposit is back as the
+  // active deposit balance and every exit deduction that was withheld from
+  // it is voided (never retained against the restored deposit). The original
+  // settlement figures stay in the exit invoice history + audit + the
+  // deductions_voided_amount figure below.
+  const deductionsVoided = Math.max(0, round2(Number(refund.deposit_paid || 0) - Number(refund.refundable_amount || 0)));
   await query(
     `UPDATE deposit_refunds
         SET refund_status = 'cancelled_reinstated', cancelled_at = NOW(),
-            cancelled_by = $2, cancellation_reason = $3, updated_at = NOW()
-      WHERE id = $1 AND refund_status NOT IN ('refunded','partially_refunded') AND amount_refunded = 0
+            cancelled_by = $2, cancellation_reason = $3,
+            deposit_restored_amount = $4, deductions_voided_amount = $5,
+            deductions_total = 0, refundable_amount = $4, remaining_amount = 0,
+            updated_at = NOW()
+      WHERE id = $1 AND refund_status NOT IN ('refunded','partially_refunded')
+        AND amount_refunded = 0 AND COALESCE(amount_utilized, 0) = 0
       RETURNING id`,
-    [Number(refundId), actor || null, String(reason).trim()]
+    [Number(refundId), actor || null, String(reason).trim(), restoredDeposit, deductionsVoided]
   );
+
+  // ── Exit settlement nullified (Phase 2): the exit is cancelled and the
+  //    tenancy continues, so the final rent charged and ALL exit deductions
+  //    are void. The finalized invoice is preserved as a record but never
+  //    counts again in any expected/collected figure.
+  let deductionsNullified = 0;
+  if (exitInv && exitInv.id) {
+    const voided = await store.cancelExitSettlement(exitInv.id, {
+      reason: String(reason).trim(),
+      actor: actor || null,
+    });
+    if (voided && voided.exit_invoice) {
+      deductionsNullified = round2(
+        Number(voided.exit_invoice.deductions_total || 0) + Number(voided.exit_invoice.rent_charged_amount || 0)
+      );
+    }
+  }
 
   await store.logAudit({
     actor: actor || 'system',
@@ -349,11 +417,20 @@ async function cancelAndReinstate(refundId, { reason, mode, new_house_paybill, n
     entityId: String(refundId),
     details: {
       refund_invoice_number: elig.exit.exit_number,
-      original_payment_reference: payment.mpesa_reference,
+      original_payment_reference: payment?.mpesa_reference || null,
+      deposit_restored_from: payment ? 'original_payment' : 'tenant_account',
       original_unit: originalUnit,
       original_house: originalHouse,
       new_unit: effectiveMode === 'reassign' ? targetVacant.unit : null,
       restored_deposit: restoredDeposit,
+      exit_deductions_nullified: deductionsNullified,
+      // Reversal record: every exit deduction withheld from the deposit is
+      // voided and the FULL original deposit is the active balance again.
+      reversal: {
+        original_deposit_paid: round2(Number(refund.deposit_paid || 0)),
+        exit_deductions_voided: deductionsVoided,
+        deposit_balance_after: restoredDeposit,
+      },
       outcome: reinstatement.outcome,
       reason: String(reason).trim(),
       final_status: 'Cancelled / Reinstated',
@@ -397,11 +474,15 @@ async function assignHeldUnit(reinstatementId, { new_house_paybill, new_unit, ac
   if (!inst) return { error: 'Reinstatement not found', code: 'NOT_FOUND' };
   if (inst.outcome !== 'DEPOSIT_ONLY') return { error: 'This reinstatement already has a unit.', code: 'NOT_ELIGIBLE' };
   if (!new_house_paybill || !new_unit) return { error: 'new_house_paybill and new_unit are required', code: 'VALIDATION' };
+  const holdCode = inst.new_tenant_code; // e.g. 'B1-R'
   const vac = await vacantUnits(new_house_paybill);
   const target = vac.units.find((u) => String(u.unit).toUpperCase() === String(new_unit).toUpperCase());
   if (!target) return { error: 'Selected unit is not an available vacant unit', code: 'UNIT_NOT_VACANT' };
-
-  const holdCode = inst.new_tenant_code; // e.g. 'B1-R'
+  // A deposit holding profile is NOT a unit — assigning it would swallow the
+  // holding row itself (it is deleted after assignment).
+  if (String(target.unit).toUpperCase() === String(holdCode).toUpperCase()) {
+    return { error: 'The deposit holding profile is not a unit — select a real available unit.', code: 'UNIT_NOT_VACANT' };
+  }
   const hold = (await query(`SELECT * FROM tenants WHERE tenant_code = $1 FOR UPDATE`, [holdCode])).rows[0];
   if (!hold) return { error: 'Holding profile not found', code: 'NOT_FOUND' };
   const targetRow = (await query(
@@ -466,4 +547,4 @@ async function reinstatementsForPayments(paymentIds) {
   return rows;
 }
 
-module.exports = { eligibility, vacantUnits, listHousesForReassignment, cancelAndReinstate, assignHeldUnit, reinstatementsForPayments };
+module.exports = { eligibility, vacantUnits, allVacantUnits, listHousesForReassignment, cancelAndReinstate, assignHeldUnit, reinstatementsForPayments };

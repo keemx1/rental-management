@@ -206,6 +206,14 @@ export const api = {
   finalizeExitInvoice(id, body = {}) {
     return request(`/exit-invoices/${id}/finalize`, { method: 'POST', body: JSON.stringify(body) });
   },
+
+  amendExitInvoice(id, body) {
+    return request(`/exit-invoices/${id}/amend`, { method: 'POST', body: JSON.stringify(body) });
+  },
+
+  getExitInvoiceAmendments(id) {
+    return request(`/exit-invoices/${id}/amendments`);
+  },
   deleteExitInvoice(id) {
     return request(`/exit-invoices/${id}`, { method: 'DELETE' });
   },
@@ -341,11 +349,36 @@ export const api = {
   drVacantUnits(housePaybill) {
     return request(`/deposit-refunds/vacant-units?house_paybill=${encodeURIComponent(housePaybill)}`);
   },
+
+  drAllVacantUnits() {
+    return request('/deposit-refunds/vacant-units-all');
+  },
   drHouseOptions() {
     return request('/deposit-refunds/houses-options');
   },
   drAssignHeldUnit(reinstatementId, body) {
     return request(`/deposit-refunds/reinstatements/${reinstatementId}/assign-unit`, { method: 'POST', body: JSON.stringify(body) });
+  },
+  druCharges(tenantCode) {
+    return request('/deposit-refunds/utilization-charges', { method: 'POST', body: JSON.stringify({ tenant_code: tenantCode }) });
+  },
+  druPreview(refundId, destinations) {
+    return request(`/deposit-refunds/${refundId}/utilization-preview`, { method: 'POST', body: JSON.stringify({ destinations }) });
+  },
+  druApply(refundId, body) {
+    return request(`/deposit-refunds/${refundId}/apply-utilization`, { method: 'POST', body: JSON.stringify(body) });
+  },
+  druList(refundId) {
+    return request(`/deposit-refunds/${refundId}/utilizations`);
+  },
+  druReceipt(utilId) {
+    return blobRequest(`/deposit-refunds/utilizations/${utilId}/receipt`);
+  },
+  useDepositPreview(refundId, destinations) {
+    return request(`/deposit-refunds/${refundId}/use-deposit-preview`, { method: 'POST', body: JSON.stringify({ destinations }) });
+  },
+  useDepositApply(refundId, body) {
+    return request(`/deposit-refunds/${refundId}/use-deposit`, { method: 'POST', body: JSON.stringify(body) });
   },
   reinstatementsForPayments(ids) {
     return request(`/deposit-refunds/reinstatements/for-payments?ids=${ids.join(',')}`);
@@ -609,6 +642,9 @@ export const api = {
   },
   document(id) {
     return request(`/documents/${id}`);
+  },
+  documentBlob(id, action = 'print') {
+    return getBlob(`/documents/${id}/${action}`);
   },
   shareDocument(id, phone_number) {
     return request(`/documents/${id}/share-whatsapp`, {

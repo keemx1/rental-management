@@ -438,6 +438,31 @@ function buildDepositsSheet(workbook, pack) {
   const tr = ws.addRow(['', '', '', '', '', tDep || null, tPen || null, tAgr || null]);
   tr.font = { bold: true, size: 9 };
   for (const ci of [6, 7, 8]) tr.getCell(ci).numFmt = '#,##0';
+
+  // Non-cash memo: internal deposit utilizations are reconciled here for
+  // visibility only — they do not alter deposit cover or collection totals.
+  const utils = (pack.utilizations || []).filter((u) => u.settlement_mode === 'security_deposit_utilization');
+  if (utils.length) {
+    ws.addRow([]);
+    sectionTitle(ws, lastCol, 'SECURITY DEPOSIT UTILIZATION — NON-CASH MEMO (EXCLUDED FROM COLLECTIONS)', '0891B2');
+    const uhr = headerRow(ws, ['Source unit', 'Receiving unit', 'Reference', 'Date', 'Amount', 'Settlement', 'Tenant', 'Notes'], '0891B2');
+    for (const u of utils) {
+      const ur = ws.addRow([
+        u.source_unit, u.destination_unit, u.receipt_number || u.utilization_ref,
+        u.utilization_date ? String(u.utilization_date).slice(0, 10) : null,
+        u.amount_utilized || null,
+        Number(u.remaining_outstanding || 0) <= 0 ? 'FULLY PAID' : 'PARTIALLY PAID',
+        u.destination_tenant_code, u.settlement_label || 'SECURITY DEPOSIT UTILIZATION',
+      ]);
+      ur.eachCell((c) => { c.font = { size: 9 }; });
+      ur.getCell(5).numFmt = '#,##0';
+    }
+    const ut = ws.addRow(['', '', '', '', 'MEMO TOTAL ONLY', utils.reduce((s, u) => s + Number(u.amount_utilized || 0), 0), '', '']);
+    ut.font = { bold: true, size: 9 };
+    ut.getCell(6).numFmt = '#,##0';
+    ws.addRow(['This memo is informational. No payments, revenue, deposit collections or landlord payable figures include these amounts.']);
+    void uhr;
+  }
   finishSheet(ws, { headerRowNum: hr.number, landscape: true });
 }
 
@@ -464,6 +489,19 @@ function buildReconciliationSheet(workbook, data, pack, f, monthLabel, propLabel
   line('Less: work order / maintenance expenses', -f.woExpenses, { note: 'Work-order charges for the month' });
   line('Less: other property expenses', -f.otherExpenses, { note: 'Contractor invoices, materials, repairs (non-WO)' });
   line('NET AMOUNT PAYABLE TO LANDLORD', f.net, { bold: true, color: GREEN });
+
+  const sduUtils = (pack.utilizations || []).filter((u) => u.settlement_mode === 'security_deposit_utilization');
+  if (sduUtils.length) {
+    ws.addRow([]);
+    sectionTitle(ws, lastCol, 'NON-CASH SECURITY DEPOSIT UTILIZATION (MEMO ONLY)', '0891B2');
+    for (const u of sduUtils) {
+      line(`Utilization ${u.receipt_number || u.utilization_ref} — ${u.source_unit || u.original_tenant_code} → ${u.destination_unit || u.destination_tenant_code}`,
+        u.amount_utilized, { numFmt: '#,##0', note: `Internal deposit settlement · ${u.settlement_label || 'SECURITY DEPOSIT UTILIZATION'} · excluded from gross collections and landlord payable` });
+    }
+    line('MEMO TOTAL — NOT CASH', sduUtils.reduce((s, u) => s + Number(u.amount_utilized || 0), 0),
+      { bold: true, note: 'Informational reconciliation of deposit utilization only' });
+  }
+
   ws.addRow([]);
   sectionTitle(ws, lastCol, 'BASIS OF FIGURES', DARK_BLUE);
   const note = (t) => { const r = ws.addRow([t]); ws.mergeCells(`A${r.number}:${lastCol}${r.number}`); r.getCell(1).font = { size: 8, color: { argb: GREY } }; };
@@ -471,6 +509,7 @@ function buildReconciliationSheet(workbook, data, pack, f, monthLabel, propLabel
   note('Commission uses each house\u2019s saved rate over collected rent less deposit, garbage and water.');
   note('Water billed comes from recorded water invoices; water collected from payment allocations.');
   note('Vacant units are included throughout; vacant meter use is flagged in the Water and Vacant Units sheets.');
+  note('Security deposit utilization is an internal allocation of an existing refund: it appears only as a non-cash memo and is never revenue or a new collection.');
   finishSheet(ws, { landscape: false, maxColWidth: 40 });
 }
 

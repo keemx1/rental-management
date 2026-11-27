@@ -7,8 +7,8 @@
  *     records (never silently undercounted), vacant = Vacant records,
  *     Total = Occupied + Vacant + Booked; a configured-vs-records mismatch is
  *     surfaced as a warning row instead of being silently forced.
- *  2. Excel live formulas on the unit table: Rent Due = SUM(Dn:Hn),
- *     Balance = In − Jn, totals row = SUM over the DYNAMIC data range (per
+ *  2. Excel live formulas on the unit table: Rent Due = SUM(Dn:In),
+ *     Balance = Jn − Kn, totals row = SUM over the DYNAMIC data range (per
  *     property — ranges differ when the property has fewer rows).
  *  3. Deposit / water totals on the totals row come from the unit records
  *     (SUM of the deposit / water columns).
@@ -136,12 +136,12 @@ async function main() {
     [HOUSE_B]
   );
 
-  const mk = async (code, house, name, rent, status, water, arrears, unitLabel) => {
+  const mk = async (code, house, name, rent, status, water, arrears, unitLabel, dep) => {
     const t = await store.createTenant({
       tenant_code: code, name, phone_number: '+254700000411',
       property_name: house === HOUSE_A ? 'ZZ Enhanced A' : 'ZZ Enhanced B',
       house_id: house, rent_amount: rent, garbage_fee_amount: 0,
-      water_charge_amount: water || 0, deposit_amount: 5000,
+      water_charge_amount: water || 0, deposit_amount: dep || 0,
       move_in_date: '2026-09-01', rent_due_date: '2026-10-05', status,
     });
     if (t && t.error) throw new Error(`createTenant ${code}: ${t.error}`);
@@ -154,8 +154,12 @@ async function main() {
   await mk('ZZEXA-2', HOUSE_A, 'ZZEX Occupied Partial', 8000, 'Active', 0, 0, 'A2');
   await mk('ZZEXA-3', HOUSE_A, 'ZZEX Occupied Water', 7000, 'Active', 1500, 0, 'A3');
   await mk('ZZEXA-4', HOUSE_A, 'ZZEX Vacant Unit', 6000, 'Vacant', 0, 0, 'A4');
-  await mk('ZZEXB-1', HOUSE_B, 'ZZEX B Paid With Deposit', 5000, 'Active', 0, 0, 'B1');
-  await mk('ZZEXB-2', HOUSE_B, 'ZZEX B Unpaid', 4000, 'Active', 0, 0, 'B2');
+  await mk('ZZEXB-1', HOUSE_B, 'ZZEX B Paid With Deposit', 5000, 'Active', 0, 0, 'B1', 5000);
+  // B2 = the B38 class (spec 2/5): deposit 7,000 due but UNPAID + a garbage
+  // fee. The report must show the deposit and garbage as individually
+  // sourced unpaid charges, not hide them in a combined figure.
+  await mk('ZZEXB-2', HOUSE_B, 'ZZEX B Unpaid', 4000, 'Active', 0, 0, 'B2', 7000);
+  await query(`UPDATE tenants SET garbage_fee_amount = 200 WHERE tenant_code = 'ZZEXB-2'`);
   // Multi-payment tenant: 12 genuine payments in the period (complete-history
   // requirement — every receipt/ref/date must be accessible, none hidden).
   await mk('ZZEXB-3', HOUSE_B, 'ZZEX B Many Payments', 12000, 'Active', 0, 0, 'B3');
@@ -226,12 +230,22 @@ async function main() {
   check(!!unitA4 && unitA4.status === 'VACANT',
     `1.11 A4 reported VACANT got ${unitA4 && unitA4.status}`);
   const unitB1 = (repB.units || []).find((u) => u.unit_number === 'B1');
-  check(!!unitB1 && Number(unitB1.deposit) === 5000 && Number(unitB1.rent_due) === 5000,
-    `1.12 B1 deposit 5000 recorded (deposit col from records) got ${unitB1 && JSON.stringify({ d: unitB1.deposit, due: unitB1.rent_due })}`);
-  // Deposit money is EXCLUDED from rent paid (B1 paid 5000 deposit + 5000 rent;
-  // rent_paid must be the 5000 charge-applied, not 10000).
-  check(!!unitB1 && Number(unitB1.rent_paid) === 5000,
-    `1.12b deposit money excluded from rent paid (B1 rent_paid 5000 not 10000) got ${unitB1 && unitB1.rent_paid}`);
+  // Total Rent Due = Deposit + Water + Garbage + Penalty + Monthly Rent +
+  // Balance B/F (spec 5) - B1's 5,000 deposit settled this month is part of
+  // the due, so due = 5,000 deposit + 5,000 rent.
+  check(!!unitB1 && Number(unitB1.deposit) === 5000 && Number(unitB1.rent_due) === 10000,
+    `1.12 B1 deposit 5000 + rent 5000 => rent_due 10000 got ${unitB1 && JSON.stringify({ d: unitB1.deposit, due: unitB1.rent_due })}`);
+  // Rent Paid = the FULL cumulative amount actually received in the month,
+  // never reduced by allocations (spec 3: B1 paid 5,000 deposit + 5,000 rent
+  // = 10,000 shown as paid; balance = due - paid = 0).
+  check(!!unitB1 && Number(unitB1.rent_paid) === 10000 && Number(unitB1.balance) === 0 && unitB1.status === 'CLEARED',
+    `1.12b B1 rent_paid = full cumulative 10000, cleared got ${unitB1 && JSON.stringify({ paid: unitB1.rent_paid, bal: unitB1.balance, s: unitB1.status })}`);
+  // B38 class (spec 2/5): unpaid deposit 7,000 + garbage 200 + rent 4,000
+  // must appear as individually sourced unpaid charges.
+  const unitB2 = (repB.units || []).find((u) => u.unit_number === 'B2');
+  check(!!unitB2 && Number(unitB2.deposit) === 7000 && Number(unitB2.garbage) === 200 && Number(unitB2.rent_due) === 11200
+    && Number(unitB2.rent_paid) === 0 && Number(unitB2.balance) === 11200 && unitB2.status === 'UNPAID',
+    `1.12c B2 B38-class: deposit 7000 + garbage 200 + rent 4000 = 11200 due, 0 paid, UNPAID got ${unitB2 && JSON.stringify({ d: unitB2.deposit, g: unitB2.garbage, due: unitB2.rent_due, paid: unitB2.rent_paid, bal: unitB2.balance, s: unitB2.status })}`);
 
   // Multi-payment tenant B3: all 12 payments present with dates/receipts/refs.
   const unitB3 = (repB.units || []).find((u) => u.unit_number === 'B3');
@@ -293,22 +307,24 @@ async function main() {
     const rA1 = findUnitRow(mainA, 'A1');
     check(rA1 === 7, `2.12 first data row is row 7 (header layout) got ${rA1}`);
     if (rA1) {
-      check(formulaOf(mainA.getRow(rA1).getCell(9)) === `SUM(D${rA1}:H${rA1})`,
-        `2.13 Rent Due formula =SUM(D${rA1}:H${rA1}) got ${formulaOf(mainA.getRow(rA1).getCell(9))}`);
-      check(Math.abs(resultOf(mainA.getRow(rA1).getCell(9)) - 10000) < 0.01,
-        `2.14 Rent Due cached result 10000 got ${resultOf(mainA.getRow(rA1).getCell(9))}`);
-      check(formulaOf(mainA.getRow(rA1).getCell(14)) === `I${rA1}-J${rA1}`,
-        `2.15 Balance formula =I${rA1}-J${rA1} got ${formulaOf(mainA.getRow(rA1).getCell(14))}`);
-      check(Math.abs(resultOf(mainA.getRow(rA1).getCell(14)) - 0) < 0.01,
-        `2.16 Balance cached result 0 got ${resultOf(mainA.getRow(rA1).getCell(14))}`);
+      check(mainA.getRow(6).getCell(6).value === 'Garbage (KES)',
+        `2.12b Garbage column inserted at F (header) got ${mainA.getRow(6).getCell(6).value}`);
+      check(formulaOf(mainA.getRow(rA1).getCell(10)) === `SUM(D${rA1}:I${rA1})`,
+        `2.13 Rent Due formula =SUM(D${rA1}:I${rA1}) got ${formulaOf(mainA.getRow(rA1).getCell(10))}`);
+      check(Math.abs(resultOf(mainA.getRow(rA1).getCell(10)) - 10000) < 0.01,
+        `2.14 Rent Due cached result 10000 got ${resultOf(mainA.getRow(rA1).getCell(10))}`);
+      check(formulaOf(mainA.getRow(rA1).getCell(15)) === `J${rA1}-K${rA1}`,
+        `2.15 Balance formula =J${rA1}-K${rA1} got ${formulaOf(mainA.getRow(rA1).getCell(15))}`);
+      check(Math.abs(resultOf(mainA.getRow(rA1).getCell(15)) - 0) < 0.01,
+        `2.16 Balance cached result 0 got ${resultOf(mainA.getRow(rA1).getCell(15))}`);
     }
 
     const rA3 = findUnitRow(mainA, 'A3');
     if (rA3) {
       check(Number(mainA.getRow(rA3).getCell(5).value) === 1500,
         `2.17 A3 water cell shows 1500 got ${mainA.getRow(rA3).getCell(5).value}`);
-      check(Math.abs(resultOf(mainA.getRow(rA3).getCell(9)) - 8500) < 0.01,
-        `2.18 A3 Rent Due 8500 (rent+water) got ${resultOf(mainA.getRow(rA3).getCell(9))}`);
+      check(Math.abs(resultOf(mainA.getRow(rA3).getCell(10)) - 8500) < 0.01,
+        `2.18 A3 Rent Due 8500 (rent+water) got ${resultOf(mainA.getRow(rA3).getCell(10))}`);
     }
 
     const tA = findTotalsRow(mainA);
@@ -323,14 +339,14 @@ async function main() {
         `2.22 deposit totals =SUM(D7:D${lastRow}) got ${formulaOf(mainA.getRow(tA).getCell(4))}`);
       check(Math.abs(resultOf(mainA.getRow(tA).getCell(4)) - 0) < 0.01,
         `2.23 house A deposit total 0 (no deposit rows) got ${resultOf(mainA.getRow(tA).getCell(4))}`);
-      check(formulaOf(mainA.getRow(tA).getCell(9)) === `SUM(I7:I${lastRow})`,
-        `2.24 rent due totals =SUM(I7:I${lastRow}) got ${formulaOf(mainA.getRow(tA).getCell(9))}`);
-      check(Math.abs(resultOf(mainA.getRow(tA).getCell(9)) - 32300) < 0.01,
-        `2.25 rent due total 32,300 (10000+8500+8500+0+5300) got ${resultOf(mainA.getRow(tA).getCell(9))}`);
-      check(Math.abs(resultOf(mainA.getRow(tA).getCell(10)) - 19300) < 0.01,
-        `2.26 rent paid total 19,300 got ${resultOf(mainA.getRow(tA).getCell(10))}`);
-      check(Math.abs(resultOf(mainA.getRow(tA).getCell(14)) - 13000) < 0.01,
-        `2.27 balance total 13,000 got ${resultOf(mainA.getRow(tA).getCell(14))}`);
+      check(formulaOf(mainA.getRow(tA).getCell(10)) === `SUM(J7:J${lastRow})`,
+        `2.24 rent due totals =SUM(J7:J${lastRow}) got ${formulaOf(mainA.getRow(tA).getCell(10))}`);
+      check(Math.abs(resultOf(mainA.getRow(tA).getCell(10)) - 32300) < 0.01,
+        `2.25 rent due total 32,300 (10000+8500+8500+0+5300) got ${resultOf(mainA.getRow(tA).getCell(10))}`);
+      check(Math.abs(resultOf(mainA.getRow(tA).getCell(11)) - 19300) < 0.01,
+        `2.26 rent paid total 19,300 got ${resultOf(mainA.getRow(tA).getCell(11))}`);
+      check(Math.abs(resultOf(mainA.getRow(tA).getCell(15)) - 13000) < 0.01,
+        `2.27 balance total 13,000 got ${resultOf(mainA.getRow(tA).getCell(15))}`);
     }
 
     // Auto-formatting: wrap + reasonable widths (squeezed columns fixed)
@@ -363,12 +379,12 @@ async function main() {
     if (tB) {
       check(formulaOf(mainB.getRow(tB).getCell(4)) === 'SUM(D7:D9)',
         `2.34 house B deposit totals use DYNAMIC range SUM(D7:D9) got ${formulaOf(mainB.getRow(tB).getCell(4))}`);
-      check(Math.abs(resultOf(mainB.getRow(tB).getCell(4)) - 5000) < 0.01,
-        `2.35 house B deposit total from records = 5000 got ${resultOf(mainB.getRow(tB).getCell(4))}`);
+      check(Math.abs(resultOf(mainB.getRow(tB).getCell(4)) - 12000) < 0.01,
+        `2.35 house B deposit total = 12,000 (B1 settled 5,000 + B2 due 7,000) got ${resultOf(mainB.getRow(tB).getCell(4))}`);
     }
     const rB1 = findUnitRow(mainB, 'B1');
-    check(rB1 === 7 && formulaOf(mainB.getRow(rB1).getCell(9)) === 'SUM(D7:H7)',
-      `2.36 B1 Rent Due formula SUM(D7:H7) got ${rB1 && formulaOf(mainB.getRow(rB1).getCell(9))}`);
+    check(rB1 === 7 && formulaOf(mainB.getRow(rB1).getCell(10)) === 'SUM(D7:I7)',
+      `2.36 B1 Rent Due formula SUM(D7:I7) got ${rB1 && formulaOf(mainB.getRow(rB1).getCell(10))}`);
 
     // ── Payment History sheet + drill-down + SUMIFS (complete history) ────
     const phB = wbB.getWorksheet('Payment History');
@@ -396,20 +412,23 @@ async function main() {
       });
       check(Math.abs(chargeSum - 12000) < 0.01, `5.6 B3 charge-applied column sums to 12000 got ${chargeSum}`);
     }
-    // Drill-down hyperlink beside consolidated Rent Paid (col P)
+    // Drill-down hyperlink beside consolidated Rent Paid (col Q after the
+    // Garbage column insertion)
     const rB3 = findUnitRow(mainB, 'B3');
     if (rB3) {
-      const linkCell = mainB.getRow(rB3).getCell(16); // P
+      const linkCell = mainB.getRow(rB3).getCell(17); // Q
       const lv = linkCell.value;
       check(lv && typeof lv === 'object' && lv.hyperlink && /Payment History/.test(lv.hyperlink),
         `5.7 B3 Rent Paid has clickable drill-down to Payment History got ${JSON.stringify(lv)}`);
       check(/12 payment/.test((lv && lv.text) || ''),
         `5.8 drill-down label shows payment count got ${lv && lv.text}`);
-      // Rent Paid (col J) is a transaction-based SUMIFS over Payment History
-      check(formulaOf(mainB.getRow(rB3).getCell(10)) === `SUMIFS('Payment History'!$M:$M,'Payment History'!$A:$A,$A${rB3})`,
-        `5.9 B3 Rent Paid = SUMIFS over Payment History got ${formulaOf(mainB.getRow(rB3).getCell(10))}`);
-      check(Math.abs(resultOf(mainB.getRow(rB3).getCell(10)) - 12000) < 0.01,
-        `5.10 B3 Rent Paid SUMIFS result 12000 got ${resultOf(mainB.getRow(rB3).getCell(10))}`);
+      // Rent Paid (col K) is a transaction-based SUMIFS over the Payment
+      // History AMOUNT column ($F:$F - the full actual payment, never the
+      // reduced charge-applied figure), plus credited prepayments.
+      check(formulaOf(mainB.getRow(rB3).getCell(11)) === `SUMIFS('Payment History'!$F:$F,'Payment History'!$A:$A,$A${rB3})`,
+        `5.9 B3 Rent Paid = SUMIFS over Payment History amounts got ${formulaOf(mainB.getRow(rB3).getCell(11))}`);
+      check(Math.abs(resultOf(mainB.getRow(rB3).getCell(11)) - 12000) < 0.01,
+        `5.10 B3 Rent Paid SUMIFS result 12000 got ${resultOf(mainB.getRow(rB3).getCell(11))}`);
     }
   }
 
@@ -449,8 +468,8 @@ async function main() {
     check(!!rAllB1 && !!rAllA4 && rAllA4 < rAllB1,
       `2.43 both properties in one sheet, A rows before B rows (A4=${rAllA4}, B1=${rAllB1})`);
     if (rAllB1) {
-      check(formulaOf(mainAll.getRow(rAllB1).getCell(9)) === `SUM(D${rAllB1}:H${rAllB1})`,
-        `2.44 B1 formula uses its OWN row (SUM(D${rAllB1}:H${rAllB1})) got ${formulaOf(mainAll.getRow(rAllB1).getCell(9))}`);
+      check(formulaOf(mainAll.getRow(rAllB1).getCell(10)) === `SUM(D${rAllB1}:I${rAllB1})`,
+        `2.44 B1 formula uses its OWN row (SUM(D${rAllB1}:I${rAllB1})) got ${formulaOf(mainAll.getRow(rAllB1).getCell(10))}`);
     }
   }
 
