@@ -9,7 +9,10 @@ router.use(requireAuthActive);
 
 router.get('/', async (req, res) => {
   try {
-    const invoices = await store.listExitInvoices(req.query.tenant_code || null);
+    const invoices = await store.listExitInvoices(req.query.tenant_code || null, {
+      tenant_id: req.query.tenant_id || null,
+      tenancy_id: req.query.tenancy_id || null,
+    });
     res.json({ exit_invoices: invoices });
   } catch (err) {
     res.status(500).json({ error: 'Failed to list exit invoices' });
@@ -26,9 +29,11 @@ router.get('/:id', async (req, res) => {
   }
 });
 
-router.post('/', async (req, res) => {
+// Opening and editing exit settlements is a management action. Drafts remain
+// independent of previous finalized tenancies and are finalized explicitly.
+router.post('/', requireAdmin, async (req, res) => {
   try {
-    const { tenant_code, lines, move_out_date, reason, outstanding_balance,
+    const { tenant_code, tenant_id, tenancy_id, lines, move_out_date, reason, outstanding_balance,
       rent_treatment, rent_charged_amount, pro_rated_days, rent_treatment_reason,
       water_charges, client_txn_id,
       deposit_treatment, deposit_applied_to_rent, deposit_applied_to_deductions, settlement_decision_reason } = req.body || {};
@@ -44,6 +49,7 @@ router.post('/', async (req, res) => {
       }
     }
     const invoice = await store.createExitInvoice(tenant_code, {
+      tenant_id, tenancy_id,
       lines: Array.isArray(lines) ? lines : [],
       move_out_date, reason, outstanding_balance,
       rent_treatment, rent_charged_amount, pro_rated_days, rent_treatment_reason,
@@ -55,6 +61,10 @@ router.post('/', async (req, res) => {
       return res.json({ exit_invoice: invoice, already_synced: true });
     }
     if (!invoice) return res.status(404).json({ error: 'Tenant not found' });
+    if (invoice.error) {
+      const status = ['TENANT_ID_MISMATCH', 'TENANCY_ID_MISMATCH', 'NO_ACTIVE_TENANCY'].includes(invoice.code) ? 409 : 400;
+      return res.status(status).json({ error: invoice.error, code: invoice.code });
+    }
     await store.logAudit({
       actor: req.user?.username,
       action: 'exit_invoice_created',
@@ -68,13 +78,14 @@ router.post('/', async (req, res) => {
   }
 });
 
-router.put('/:id', async (req, res) => {
+router.put('/:id', requireAdmin, async (req, res) => {
   try {
-    const { lines, move_out_date, reason, outstanding_balance,
+    const { tenant_id, tenancy_id, lines, move_out_date, reason, outstanding_balance,
       rent_treatment, rent_charged_amount, pro_rated_days, rent_treatment_reason,
       water_charges,
       deposit_treatment, deposit_applied_to_rent, deposit_applied_to_deductions, settlement_decision_reason } = req.body || {};
     const patch = {
+      tenant_id, tenancy_id,
       lines: lines !== undefined ? lines : undefined,
       move_out_date, reason, outstanding_balance,
       rent_treatment, rent_charged_amount, pro_rated_days, rent_treatment_reason,
@@ -83,7 +94,10 @@ router.put('/:id', async (req, res) => {
     };
     const invoice = await store.updateExitInvoice(req.params.id, patch);
     if (!invoice) return res.status(404).json({ error: 'Exit invoice not found' });
-    if (invoice.error) return res.status(409).json({ error: invoice.error, code: invoice.code });
+    if (invoice.error) {
+      const status = ['EXIT_INVOICE_FINALIZED', 'TENANT_ID_MISMATCH', 'TENANCY_ID_MISMATCH'].includes(invoice.code) ? 409 : 400;
+      return res.status(status).json({ error: invoice.error, code: invoice.code });
+    }
     res.json({ exit_invoice: invoice });
   } catch (err) {
     res.status(500).json({ error: 'Failed to update exit invoice: ' + err.message });
@@ -130,12 +144,18 @@ router.get('/:id/amendments', async (req, res) => {
   }
 });
 
-router.post('/:id/finalize', async (req, res) => {
+// Manual finalization is a management-only action. Drafts stay Draft until
+// this endpoint is called; vacating a unit can never finalize one.
+router.post('/:id/finalize', requireAdmin, async (req, res) => {
   try {
-    const { move_out_date, reason } = req.body || {};
-    const invoice = await store.finalizeExitInvoice(req.params.id, { move_out_date, reason }, req.user?.username);
+    const { move_out_date, reason, tenant_id, tenancy_id } = req.body || {};
+    const invoice = await store.finalizeExitInvoice(req.params.id,
+      { move_out_date, reason, tenant_id, tenancy_id }, req.user?.username);
     if (!invoice) return res.status(404).json({ error: 'Exit invoice not found' });
-    if (invoice.error) return res.status(400).json({ error: invoice.error });
+    if (invoice.error) {
+      const status = ['EXIT_ALREADY_FINALIZED', 'DUPLICATE_FINALIZED_EXIT', 'DUPLICATE_REFUND', 'TENANT_ID_MISMATCH', 'TENANCY_ID_MISMATCH'].includes(invoice.code) ? 409 : 400;
+      return res.status(status).json({ error: invoice.error, code: invoice.code });
+    }
     await store.logAudit({
       actor: req.user?.username,
       action: 'exit_invoice_finalized',
@@ -149,7 +169,7 @@ router.post('/:id/finalize', async (req, res) => {
   }
 });
 
-router.delete('/:id', async (req, res) => {
+router.delete('/:id', requireAdmin, async (req, res) => {
   try {
     const ok = await store.deleteExitInvoice(req.params.id);
     if (ok && ok.error) return res.status(409).json({ error: ok.error, code: ok.code });

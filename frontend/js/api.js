@@ -190,9 +190,13 @@ export const api = {
   deleteAgreement(tenantId, agreementId) {
     return request(`/tenants/${encodeURIComponent(tenantId)}/agreements/${agreementId}`, { method: 'DELETE' });
   },
-  listExitInvoices(tenant_code = null) {
-    const qs = tenant_code ? `?tenant_code=${encodeURIComponent(tenant_code)}` : '';
-    return request(`/exit-invoices${qs}`);
+  listExitInvoices(tenant_code = null, filters = {}) {
+    const params = new URLSearchParams();
+    if (tenant_code) params.set('tenant_code', tenant_code);
+    if (filters && filters.tenant_id) params.set('tenant_id', filters.tenant_id);
+    if (filters && filters.tenancy_id) params.set('tenancy_id', filters.tenancy_id);
+    const qs = params.toString();
+    return request(`/exit-invoices${qs ? `?${qs}` : ''}`);
   },
   getExitInvoice(id) {
     return request(`/exit-invoices/${id}`);

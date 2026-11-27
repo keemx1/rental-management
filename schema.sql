@@ -14,6 +14,10 @@ CREATE TABLE IF NOT EXISTS users (
 
 CREATE TABLE IF NOT EXISTS tenants (
   tenant_code VARCHAR(32) PRIMARY KEY,
+  -- Immutable identities: tenant_code is only the reusable unit label.
+  -- Settlements are owned by tenant_id + active_tenancy_id, never by the code.
+  tenant_id VARCHAR(64) NULL,
+  active_tenancy_id VARCHAR(64) NULL,
   name VARCHAR(128) NOT NULL,
   phone_number VARCHAR(20) NOT NULL,
   house_paybill_number VARCHAR(32) NULL,
@@ -602,6 +606,9 @@ END $$;
 -- Archived records are never deleted except by a System Administrator.
 CREATE TABLE IF NOT EXISTS tenancy_archive (
   id SERIAL PRIMARY KEY,
+  -- Permanent identities copied from the live tenancy at archive time.
+  tenant_id VARCHAR(64) NULL,
+  tenancy_id VARCHAR(64) NULL,
   tenant_code VARCHAR(32) NOT NULL,
   property_name VARCHAR(128) NULL,
   house_paybill_number VARCHAR(32) NULL REFERENCES houses(paybill_number) ON DELETE SET NULL,
@@ -730,6 +737,9 @@ CREATE TABLE IF NOT EXISTS exit_invoices (
   id SERIAL PRIMARY KEY,
   exit_number VARCHAR(32) NOT NULL UNIQUE,
   tenant_code VARCHAR(32) NOT NULL,
+  -- Immutable settlement ownership: tenant_code is display/search only.
+  tenant_id VARCHAR(64) NULL,
+  tenancy_id VARCHAR(64) NULL,
   -- Permanent identity snapshot: finalized settlements never copy a later
   -- occupant's details just because the unit code was re-let.
   tenant_name VARCHAR(128) NULL,
@@ -1221,6 +1231,9 @@ CREATE INDEX IF NOT EXISTS idx_sal_ded_month ON salary_deductions (salary_month)
 CREATE TABLE IF NOT EXISTS deposit_refunds (
   id SERIAL PRIMARY KEY,
   tenant_code VARCHAR(64) NOT NULL,
+  -- Immutable settlement ownership; copied from the linked exit invoice.
+  tenant_id VARCHAR(64) NULL,
+  tenancy_id VARCHAR(64) NULL,
   -- Permanent identity snapshot from the finalized exit (never re-read from
   -- the live tenant row when a unit is re-let).
   tenant_name VARCHAR(128) NULL,
@@ -1293,9 +1306,13 @@ CREATE TABLE IF NOT EXISTS deposit_refund_utilizations (
   exit_invoice_id INTEGER NULL,
   exit_number VARCHAR(64) NULL,
   original_tenant_code VARCHAR(64) NOT NULL,
+  original_tenant_id VARCHAR(64) NULL,
+  original_tenancy_id VARCHAR(64) NULL,
   source_house_paybill VARCHAR(32) NULL,
   source_unit VARCHAR(64) NULL,
   destination_tenant_code VARCHAR(64) NOT NULL,
+  destination_tenant_id VARCHAR(64) NULL,
+  destination_tenancy_id VARCHAR(64) NULL,
   destination_house_paybill VARCHAR(32) NULL,
   destination_unit VARCHAR(64) NULL,
   amount_utilized DECIMAL(14, 2) NOT NULL DEFAULT 0,
@@ -1600,6 +1617,32 @@ BEGIN
   IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='payments' AND column_name='source') THEN ALTER TABLE payments ADD COLUMN source VARCHAR(32) NOT NULL DEFAULT 'manual'; END IF;
 END $$;
 
+-- The audit trigger created by migrate-financial-integrity.js stores tenancy
+-- identity verbatim. Legacy versions cast it to integer, which breaks the
+-- immutable string tenancy IDs introduced in v105.
+CREATE OR REPLACE FUNCTION audit_financial_write() RETURNS trigger AS $fn$
+  DECLARE v JSONB; v_tenancy TEXT;
+  BEGIN
+    v := to_jsonb(NEW);
+    v_tenancy := v->>'tenancy_id';
+    INSERT INTO audit_log (actor, action, entity_type, entity_id, details)
+    VALUES (
+      COALESCE(v->>'source', 'system'),
+      TG_ARGV[0],
+      TG_ARGV[1],
+      COALESCE(v->>'id', ''),
+      jsonb_build_object(
+        'origin', COALESCE(v->>'source', 'system'),
+        'tenant_code', COALESCE(v->>'tenant_code', ''),
+        'amount', COALESCE(v->>'amount', COALESCE(v->>'refundable_amount', '0')),
+        'reference', COALESCE(v->>'mpesa_reference', COALESCE(v->>'exit_number', COALESCE(v->>'receipt_number', ''))),
+        'tenancy_id', v_tenancy,
+        'recorded_at', to_char(NOW(), 'YYYY-MM-DD"T"HH24:MI:SSOF')
+      )::text
+    );
+    RETURN NEW;
+  END $fn$ LANGUAGE plpgsql;
+
 -- ── SECURITY DEPOSIT UTILISATION ACROSS ACTIVE TENANCIES (v103) ──────────────
 -- Integrated USE DEPOSIT settlement of a finalized refund. These columns are
 -- additive: the older DEPOSIT REFUND UTILIZATION workflow keeps its existing
@@ -1619,3 +1662,62 @@ BEGIN
   IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='deposit_refund_utilizations' AND column_name='idempotency_key') THEN ALTER TABLE deposit_refund_utilizations ADD COLUMN idempotency_key VARCHAR(128) NULL; END IF;
 END $$;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_dru_idempotency ON deposit_refund_utilizations (idempotency_key) WHERE idempotency_key IS NOT NULL;
+
+-- ── PER-TENANT / PER-TENANCY SETTLEMENT OWNERSHIP (v105) ─────────────────────
+-- tenant_code is a reusable unit label. Every exit settlement and deposit
+-- refund must be owned by immutable tenant_id + tenancy_id values so a later
+-- occupant can never inherit, reopen or block an earlier tenancy's records.
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='tenants' AND column_name='tenant_id') THEN ALTER TABLE tenants ADD COLUMN tenant_id VARCHAR(64) NULL; END IF;
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='tenants' AND column_name='active_tenancy_id') THEN ALTER TABLE tenants ADD COLUMN active_tenancy_id VARCHAR(64) NULL; END IF;
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='tenancy_archive' AND column_name='tenant_id') THEN ALTER TABLE tenancy_archive ADD COLUMN tenant_id VARCHAR(64) NULL; END IF;
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='tenancy_archive' AND column_name='tenancy_id') THEN ALTER TABLE tenancy_archive ADD COLUMN tenancy_id VARCHAR(64) NULL; END IF;
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='exit_invoices' AND column_name='tenant_id') THEN ALTER TABLE exit_invoices ADD COLUMN tenant_id VARCHAR(64) NULL; END IF;
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='exit_invoices' AND column_name='tenancy_id') THEN ALTER TABLE exit_invoices ADD COLUMN tenancy_id VARCHAR(64) NULL; END IF;
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='deposit_refunds' AND column_name='tenant_id') THEN ALTER TABLE deposit_refunds ADD COLUMN tenant_id VARCHAR(64) NULL; END IF;
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='deposit_refunds' AND column_name='tenancy_id') THEN ALTER TABLE deposit_refunds ADD COLUMN tenancy_id VARCHAR(64) NULL; END IF;
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='deposit_refund_utilizations' AND column_name='original_tenant_id') THEN ALTER TABLE deposit_refund_utilizations ADD COLUMN original_tenant_id VARCHAR(64) NULL; END IF;
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='deposit_refund_utilizations' AND column_name='original_tenancy_id') THEN ALTER TABLE deposit_refund_utilizations ADD COLUMN original_tenancy_id VARCHAR(64) NULL; END IF;
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='deposit_refund_utilizations' AND column_name='destination_tenant_id') THEN ALTER TABLE deposit_refund_utilizations ADD COLUMN destination_tenant_id VARCHAR(64) NULL; END IF;
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='deposit_refund_utilizations' AND column_name='destination_tenancy_id') THEN ALTER TABLE deposit_refund_utilizations ADD COLUMN destination_tenancy_id VARCHAR(64) NULL; END IF;
+END $$;
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_tenants_tenant_id ON tenants (tenant_id) WHERE tenant_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_tenants_active_tenancy_id ON tenants (active_tenancy_id) WHERE active_tenancy_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_archive_tenancy_id ON tenancy_archive (tenancy_id) WHERE tenancy_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_exit_inv_tenant_id ON exit_invoices (tenant_id);
+CREATE INDEX IF NOT EXISTS idx_exit_inv_tenancy_id ON exit_invoices (tenancy_id);
+CREATE INDEX IF NOT EXISTS idx_dep_ref_tenant_id ON deposit_refunds (tenant_id);
+CREATE INDEX IF NOT EXISTS idx_dep_ref_tenancy_id ON deposit_refunds (tenancy_id);
+CREATE INDEX IF NOT EXISTS idx_dru_original_tenancy ON deposit_refund_utilizations (original_tenancy_id);
+CREATE INDEX IF NOT EXISTS idx_dru_destination_tenancy ON deposit_refund_utilizations (destination_tenancy_id);
+
+-- One live finalized settlement and one live refund per tenancy. Cancelled
+-- settlements/refunds are excluded so a corrected tenancy can be reprocessed.
+-- Legacy duplicates are left to the application guards: the index is only
+-- created when the existing data can satisfy it, so startup never fails.
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_indexes WHERE indexname = 'uq_exit_finalized_per_tenancy')
+     AND NOT EXISTS (
+       SELECT 1 FROM exit_invoices
+       WHERE tenancy_id IS NOT NULL AND status = 'Finalized' AND exit_cancelled_at IS NULL
+       GROUP BY tenancy_id HAVING COUNT(*) > 1
+     ) THEN
+    CREATE UNIQUE INDEX uq_exit_finalized_per_tenancy
+      ON exit_invoices (tenancy_id)
+      WHERE tenancy_id IS NOT NULL AND status = 'Finalized' AND exit_cancelled_at IS NULL;
+  END IF;
+
+  IF NOT EXISTS (SELECT 1 FROM pg_indexes WHERE indexname = 'uq_refund_live_per_tenancy')
+     AND NOT EXISTS (
+       SELECT 1 FROM deposit_refunds
+       WHERE tenancy_id IS NOT NULL AND cancelled_at IS NULL
+       GROUP BY tenancy_id HAVING COUNT(*) > 1
+     ) THEN
+    CREATE UNIQUE INDEX uq_refund_live_per_tenancy
+      ON deposit_refunds (tenancy_id)
+      WHERE tenancy_id IS NOT NULL AND cancelled_at IS NULL;
+  END IF;
+END $$;

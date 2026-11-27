@@ -16,7 +16,16 @@
  *  - everything lands in audit_log + deposit_reinstatements
  */
 
+const crypto = require('crypto');
 const store = require('../storage/store');
+
+// A re-let or a moved reinstated tenant is a NEW occupancy of that unit code.
+function newTenancyIdentity() {
+  return {
+    tenantId: `TNT-${crypto.randomUUID()}`,
+    tenancyId: `TEN-${crypto.randomUUID()}`,
+  };
+}
 
 const round2 = (n) => Math.round(Number(n || 0) * 100) / 100;
 const today = () => new Date().toISOString().slice(0, 10);
@@ -300,15 +309,18 @@ async function cancelAndReinstate(refundId, { reason, mode, new_house_paybill, n
       const d = new Date(); d.setMonth(d.getMonth() + 1);
       return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-05`;
     })();
+    const ids = newTenancyIdentity();
     await query(
-      `UPDATE tenants SET name = $2, phone_number = $3, national_id = $4, status = 'Active',
-              move_in_date = $5, move_out_date = NULL, exit_reason = NULL,
-              rent_due_date = $6, deposit_amount = $7, deposit_paid = $8,
+      `UPDATE tenants SET tenant_id = $2, active_tenancy_id = $3,
+              name = $4, phone_number = $5, national_id = $6, status = 'Active',
+              move_in_date = $7, move_out_date = NULL, exit_reason = NULL,
+              rent_due_date = $8, deposit_amount = $9, deposit_paid = $10,
               rent_paid_this_month = 0, arrears = 0, credit_balance = 0,
               advance_rent_balance = 0, advance_rent_until = NULL,
               garbage_fee_paid = 0, water_charge_paid = 0, updated_at = NOW()
         WHERE tenant_code = $1`,
-      [targetVacant.unit, origName, origPhone, origId, today(), nextDue,
+      [targetVacant.unit, ids.tenantId, ids.tenancyId,
+        origName, origPhone, origId, today(), nextDue,
         Number(refund.deposit_amount || targetVacant.deposit_amount || 0), restoredDeposit]
     );
     tenantNow = await store.getTenant(targetVacant.unit);
@@ -333,11 +345,12 @@ async function cancelAndReinstate(refundId, { reason, mode, new_house_paybill, n
     const holdCode = `${refund.tenant_code}-R`;
     const existingHold = (await query(`SELECT tenant_code FROM tenants WHERE tenant_code = $1`, [holdCode])).rows[0];
     if (existingHold) return { error: `Holding profile ${holdCode} already exists — use Assign Unit.`, code: 'HOLD_EXISTS' };
+    const holdIds = newTenancyIdentity();
     await query(
-      `INSERT INTO tenants (tenant_code, name, phone_number, national_id, house_paybill_number,
+      `INSERT INTO tenants (tenant_code, tenant_id, active_tenancy_id, name, phone_number, national_id, house_paybill_number,
               property_name, status, rent_amount, deposit_amount, deposit_paid, arrears, move_in_date, rent_due_date)
-       VALUES ($1,$2,$3,$4,$5,$6,'Vacant',0,$7,$8,0,$9,$10)`,
-      [holdCode, origName, origPhone, origId, originalHouse,
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'Vacant',0,$9,$10,0,$11,$12)`,
+      [holdCode, holdIds.tenantId, holdIds.tenancyId, origName, origPhone, origId, originalHouse,
         elig.original.property || null,
         Number(refund.deposit_amount || 0), restoredDeposit,
         archive?.move_in_date ? localDate(archive.move_in_date) : today(),
@@ -494,12 +507,15 @@ async function assignHeldUnit(reinstatementId, { new_house_paybill, new_unit, ac
     const d = new Date(); d.setMonth(d.getMonth() + 1);
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-05`;
   })();
+  const targetIds = newTenancyIdentity();
   await query(
-    `UPDATE tenants SET name = $2, phone_number = $3, national_id = $4, status = 'Active',
-            move_in_date = $5, rent_due_date = $6, deposit_amount = $7, deposit_paid = $8,
-            rent_amount = $9, arrears = 0, credit_balance = 0, updated_at = NOW()
+    `UPDATE tenants SET tenant_id = $2, active_tenancy_id = $3,
+            name = $4, phone_number = $5, national_id = $6, status = 'Active',
+            move_in_date = $7, rent_due_date = $8, deposit_amount = $9, deposit_paid = $10,
+            rent_amount = $11, arrears = 0, credit_balance = 0, updated_at = NOW()
       WHERE tenant_code = $1`,
-    [target.unit, hold.name, hold.phone_number, hold.national_id, today(), nextDue,
+    [target.unit, targetIds.tenantId, targetIds.tenancyId,
+      hold.name, hold.phone_number, hold.national_id, today(), nextDue,
       hold.deposit_amount, hold.deposit_paid, target.rent_amount]
   );
   // The hold-profile's documents (reinstatement receipt) follow the tenant

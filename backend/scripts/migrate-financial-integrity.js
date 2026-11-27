@@ -156,7 +156,7 @@ const AUDIT_FN_SQL = `
           'tenant_code', COALESCE(v->>'tenant_code', ''),
           'amount', COALESCE(v->>'amount', COALESCE(v->>'refundable_amount', '0')),
           'reference', COALESCE(v->>'mpesa_reference', COALESCE(v->>'exit_number', COALESCE(v->>'receipt_number', ''))),
-          'tenancy_id', CASE WHEN v_tenancy IS NULL THEN NULL ELSE v_tenancy::int END,
+          'tenancy_id', v_tenancy,
           'recorded_at', to_char(NOW(), 'YYYY-MM-DD"T"HH24:MI:SSOF')
         )::text
       );

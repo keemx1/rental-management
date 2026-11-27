@@ -13,7 +13,7 @@ import { stagePhoto, stagedMediaFor, markMediaSynced } from './offline-media.js'
 import { detectWaterAnomaly } from './water-anomaly.js';
 import { prepareAgreementFiles } from './agreement-scan.js';
 
- const GEHM_VERSION = 'v92';
+ const GEHM_VERSION = 'v105';
 try { console.log(`[GEHM] app ${GEHM_VERSION} loaded`); } catch (_) {}
 try {
   const vEl = document.getElementById('gehm-version');
@@ -2421,7 +2421,7 @@ async function openCancelExitFromEi() {
   }
 }
 
-async function openExitInvoiceModal(tenantCode, invoiceId = null, displayOverride = null) {
+async function openExitInvoiceModal(tenantCode, invoiceId = null, displayOverride = null, options = {}) {
   window._eiEditing = false;
   _lastEiInvoice = null;
   const modal = document.getElementById('exit-invoice-modal');
@@ -2429,6 +2429,8 @@ async function openExitInvoiceModal(tenantCode, invoiceId = null, displayOverrid
 
   document.getElementById('ei-id').value = '';
   document.getElementById('ei-tenant-code').value = tenantCode;
+  document.getElementById('ei-tenant-id').value = displayOverride?.tenant_id || '';
+  document.getElementById('ei-tenancy-id').value = displayOverride?.tenancy_id || '';
   document.getElementById('ei-move-out-date').value = new Date().toISOString().slice(0, 10);
   document.getElementById('ei-exit-reason').value = '';
   document.getElementById('ei-mark-vacant-panel')?.classList.add('hidden');
@@ -2452,11 +2454,34 @@ async function openExitInvoiceModal(tenantCode, invoiceId = null, displayOverrid
       const r = await api.getExitInvoice(invoiceId);
       existing = (r && r.exit_invoice) || r || null;
     } catch (_) { existing = null; }
+    if (existing) {
+      document.getElementById('ei-tenant-id').value = existing.tenant_id || '';
+      document.getElementById('ei-tenancy-id').value = existing.tenancy_id || '';
+    }
   } else {
-    try {
-      const { exit_invoices } = await api.listExitInvoices(tenantCode);
-      existing = exit_invoices[0] || null;
-    } catch (_) { existing = null; }
+    // A unit code is REUSABLE. Resolve the current immutable identity and only
+    // resume a draft that belongs to it. A previous tenant's finalized exit is
+    // never reopened as the current occupant's settlement.
+    if (!displayOverride?.tenant_id || !displayOverride?.tenancy_id) {
+      try {
+        const r = await api.tenant(tenantCode);
+        const t = (r && r.tenant) || r || {};
+        if (t.tenant_id) document.getElementById('ei-tenant-id').value = t.tenant_id;
+        if (t.active_tenancy_id) document.getElementById('ei-tenancy-id').value = t.active_tenancy_id;
+      } catch (_) { /* server derives identity from the live tenant on save */ }
+    }
+    if (!options.forceNewDraft) {
+      const tenancyId = document.getElementById('ei-tenancy-id').value || null;
+      // Never broaden a resume to the reusable unit code: if the current
+      // immutable identity could not be resolved, open a fresh draft instead.
+      if (tenancyId) {
+        try {
+          const tenantId = document.getElementById('ei-tenant-id').value || null;
+          const { exit_invoices } = await api.listExitInvoices(tenantCode, { tenant_id: tenantId, tenancy_id: tenancyId });
+          existing = (exit_invoices || []).find((e) => e.status === 'Draft' && e.tenancy_id === tenancyId) || null;
+        } catch (_) { existing = null; }
+      }
+    }
   }
 
   const depPaid = displayOverride
@@ -2555,6 +2580,8 @@ async function saveEiDraft() {
 
   const body = {
     tenant_code: tenantCode,
+    tenant_id: document.getElementById('ei-tenant-id')?.value || null,
+    tenancy_id: document.getElementById('ei-tenancy-id')?.value || null,
     lines,
     move_out_date: document.getElementById('ei-move-out-date').value || null,
     reason: document.getElementById('ei-exit-reason').value.trim() || null,
@@ -2604,6 +2631,8 @@ async function finalizeEi() {
     const res = await api.finalizeExitInvoice(invoice.id, {
       move_out_date: document.getElementById('ei-move-out-date').value || null,
       reason: document.getElementById('ei-exit-reason').value.trim() || null,
+      tenant_id: document.getElementById('ei-tenant-id')?.value || null,
+      tenancy_id: document.getElementById('ei-tenancy-id')?.value || null,
     });
     const fin = res.exit_invoice;
     _lastEiInvoice = fin;
@@ -10911,6 +10940,11 @@ document.getElementById('btn-statement-close')?.addEventListener('click', () => 
 });
 
 // Exit Invoice modal handlers
+document.getElementById('btn-ei-new')?.addEventListener('click', () => {
+  const tenantCode = document.getElementById('ei-tenant-code')?.value;
+  if (!tenantCode) return;
+  openExitInvoiceModal(tenantCode, null, null, { forceNewDraft: true });
+});
 document.getElementById('btn-ei-add-line')?.addEventListener('click', () => {
   const tbody = document.getElementById('ei-lines-tbody');
   if (!tbody) return;
@@ -14411,7 +14445,9 @@ document.getElementById('btn-dr-view-exit-invoice')?.addEventListener('click', a
     const { refund } = await api.getDepositRefund(drDetailId);
     if (refund?.exit_invoice_id) {
       document.getElementById('dr-detail-modal').classList.add('hidden');
-      openExitInvoiceModal(refund.tenant_code);
+      // Open the exact invoice that produced THIS refund. Never fall back to
+      // an arbitrary invoice for the reusable unit code.
+      openExitInvoiceModal(refund.tenant_code, refund.exit_invoice_id);
     }
   } catch (err) {
     console.error('[DepositRefunds] Failed to load exit invoice:', err);

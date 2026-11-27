@@ -1,6 +1,16 @@
 'use strict';
 
+const crypto = require('crypto');
 const { pool } = require('../config/database');
+
+// A confirmed future tenancy is a NEW occupancy, even when it takes over an
+// existing vacant unit row. Its settlement identity must never be reused.
+function newTenancyIdentity() {
+  return {
+    tenantId: `TNT-${crypto.randomUUID()}`,
+    tenancyId: `TEN-${crypto.randomUUID()}`,
+  };
+}
 
 // ─── List Future Tenancies ─────────────────────────────────────────────────
 
@@ -283,21 +293,24 @@ async function activateFutureTenancy(futureTenancyId, store) {
     if (tenantRow) {
       // Fresh tenancy starts financially clean: booking amounts REPLACE
       // (never add to) whatever the previous tenant left on the shared unit row.
+      const ids = newTenancyIdentity();
       await run(
-        'UPDATE tenants SET name = $2, phone_number = $3, national_id = $4,' +
-        ' rent_amount = $5, deposit_amount = $6,' +
-        ' house_paybill_number = COALESCE($7, house_paybill_number),' +
-        ' property_name = COALESCE($8, property_name),' +
-        ' unit_label = COALESCE($9, unit_label),' +
-        " status = 'Active', move_in_date = $10, rent_due_date = $11," +
-        ' deposit_paid = $12, rent_paid_this_month = $13, credit_balance = $14,' +
-        ' garbage_fee_amount = $15, water_charge_amount = $16,' +
+        'UPDATE tenants SET tenant_id = $2, active_tenancy_id = $3,' +
+        ' name = $4, phone_number = $5, national_id = $6,' +
+        ' rent_amount = $7, deposit_amount = $8,' +
+        ' house_paybill_number = COALESCE($9, house_paybill_number),' +
+        ' property_name = COALESCE($10, property_name),' +
+        ' unit_label = COALESCE($11, unit_label),' +
+        " status = 'Active', move_in_date = $12, rent_due_date = $13," +
+        ' deposit_paid = $14, rent_paid_this_month = $15, credit_balance = $16,' +
+        ' garbage_fee_amount = $17, water_charge_amount = $18,' +
         ' arrears = 0, garbage_fee_paid = 0, water_charge_paid = 0,' +
         ' advance_rent_until = NULL, advance_rent_balance = 0, opening_advance_rent = 0,' +
         ' agreement_charge = 0, agreement_paid = 0, agreement_outstanding = 0,' +
         ' move_out_date = NULL, exit_reason = NULL, notice_to_vacate_date = NULL,' +
         ' updated_at = NOW() WHERE tenant_code = $1',
-        [tenantRow.tenant_code, ft.tenant_name, ft.phone_number, ft.national_id || null,
+        [tenantRow.tenant_code, ids.tenantId, ids.tenancyId,
+         ft.tenant_name, ft.phone_number, ft.national_id || null,
          Number(ft.rent_amount || 0), Number(ft.deposit_amount || 0),
          ft.house_paybill || null, ft.property_name || null, ft.unit_label || null,
          today, rentDueDate, depositPaid, rentPaid, otherPaid, garbageFeeAmount, waterChargeAmount]

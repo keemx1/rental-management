@@ -1,7 +1,14 @@
 /**
  * PostgreSQL Database Storage layer.
  */
+const crypto = require('crypto');
 const { query, pool } = require('../config/database');
+
+// Immutable settlement ownership IDs. tenant_code is only a reusable unit
+// label and must never be used as the primary link for exit settlements.
+function newSettlementId(prefix) {
+  return `${prefix}-${crypto.randomUUID()}`;
+}
 
 async function init() {
   // No-op: Table creation and seeding is handled on startup in database.js
@@ -170,7 +177,7 @@ async function listTenants(filters = {}) {
 
 async function getTenant(id, run) {
   const res = await runOrQuery(run,
-    `SELECT t.tenant_code AS id, t.tenant_code, t.name, t.phone_number, t.national_id, t.house_paybill_number AS house_id, t.property_name, t.unit_label, t.rent_amount, t.arrears, t.arrears_manually_set, t.deposit_amount, t.deposit_paid, t.garbage_fee_amount, t.garbage_fee_paid, t.water_charge_amount, t.water_charge_paid, t.rent_paid_this_month, t.credit_balance, t.advance_rent_until::text AS advance_rent_until, t.advance_rent_balance, t.opening_advance_rent, t.agreement_charge, t.agreement_paid, t.agreement_outstanding, t.move_in_date::text AS move_in_date, t.move_out_date::text AS move_out_date, t.notice_to_vacate_date::text AS notice_to_vacate_date, t.exit_reason, t.rent_due_date::text AS rent_due_date, t.rent_due_time, t.status, t.created_at, t.updated_at, t.guardian_name, t.guardian_id, t.guardian_phone, t.guardian_relationship, t.standard_monthly_rent, t.first_billing_method, t.first_billing_charge, t.first_billing_reason, t.first_billing_days, h.payment_method, h.payment_paybill, h.account_number_format, h.till_number, h.till_name
+    `SELECT t.tenant_code AS id, t.tenant_code, t.tenant_id, t.active_tenancy_id, t.name, t.phone_number, t.national_id, t.house_paybill_number AS house_id, t.property_name, t.unit_label, t.rent_amount, t.arrears, t.arrears_manually_set, t.deposit_amount, t.deposit_paid, t.garbage_fee_amount, t.garbage_fee_paid, t.water_charge_amount, t.water_charge_paid, t.rent_paid_this_month, t.credit_balance, t.advance_rent_until::text AS advance_rent_until, t.advance_rent_balance, t.opening_advance_rent, t.agreement_charge, t.agreement_paid, t.agreement_outstanding, t.move_in_date::text AS move_in_date, t.move_out_date::text AS move_out_date, t.notice_to_vacate_date::text AS notice_to_vacate_date, t.exit_reason, t.rent_due_date::text AS rent_due_date, t.rent_due_time, t.status, t.created_at, t.updated_at, t.guardian_name, t.guardian_id, t.guardian_phone, t.guardian_relationship, t.standard_monthly_rent, t.first_billing_method, t.first_billing_charge, t.first_billing_reason, t.first_billing_days, h.payment_method, h.payment_paybill, h.account_number_format, h.till_number, h.till_name
      FROM tenants t LEFT JOIN houses h ON t.house_paybill_number = h.paybill_number WHERE t.tenant_code = $1`,
     [id]
   );
@@ -226,12 +233,16 @@ async function createTenant(data) {
   const agreementPaid = Number(data.agreement_paid || 0);
   const agreementOutstanding = Math.max(0, agreementCharge - agreementPaid);
 
+  const tenantId = newSettlementId('TNT');
+  const activeTenancyId = newSettlementId('TEN');
   const res = await query(
-    `INSERT INTO tenants (tenant_code, name, phone_number, national_id, house_paybill_number, property_name, rent_amount, deposit_amount, garbage_fee_amount, water_charge_amount, move_in_date, rent_due_date, rent_due_time, status, arrears, opening_advance_rent, agreement_charge, agreement_paid, agreement_outstanding)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+    `INSERT INTO tenants (tenant_code, tenant_id, active_tenancy_id, name, phone_number, national_id, house_paybill_number, property_name, rent_amount, deposit_amount, garbage_fee_amount, water_charge_amount, move_in_date, rent_due_date, rent_due_time, status, arrears, opening_advance_rent, agreement_charge, agreement_paid, agreement_outstanding)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
      RETURNING *, tenant_code AS id, house_paybill_number AS house_id, rent_due_date::text AS rent_due_date, move_in_date::text AS move_in_date`,
     [
       data.tenant_code,
+      tenantId,
+      activeTenancyId,
       data.name,
       data.phone_number,
       data.national_id || null,
@@ -315,6 +326,10 @@ async function updateTenant(id, patch, run) {
   
   // Remove unit_label from updatePatch if present (since we don't store it anymore)
   delete updatePatch.unit_label;
+  // Immutable identities are issued only by lifecycle functions (create/occupy).
+  delete updatePatch.tenant_id;
+  delete updatePatch.active_tenancy_id;
+  delete updatePatch.tenancy_id;
 
   // Recalculate agreement_outstanding if agreement_charge or agreement_paid changes
   if (updatePatch.agreement_charge !== undefined || updatePatch.agreement_paid !== undefined) {
@@ -6961,6 +6976,18 @@ async function createExitInvoice(tenantCode, data = {}) {
   }
   const tenant = await getTenant(tenantCode);
   if (!tenant) return null;
+  if (!String(tenant.name || '').trim()) {
+    return { error: 'This unit has no active tenancy. Register the tenant before opening an exit invoice.', code: 'NO_ACTIVE_TENANCY' };
+  }
+  // Anyone opening a settlement must reference the CURRENT immutable identity.
+  // A stale/foreign identity is refused instead of silently attaching a new
+  // invoice to the wrong tenant or the wrong occupancy of this unit code.
+  if (data.tenant_id && tenant.tenant_id && String(data.tenant_id) !== String(tenant.tenant_id)) {
+    return { error: 'Tenant identity changed. Reload the tenant before opening an exit invoice.', code: 'TENANT_ID_MISMATCH' };
+  }
+  if (data.tenancy_id && tenant.active_tenancy_id && String(data.tenancy_id) !== String(tenant.active_tenancy_id)) {
+    return { error: 'This tenancy is no longer current. Reload the tenant before opening an exit invoice.', code: 'TENANCY_ID_MISMATCH' };
+  }
   const exitNumber = await generateExitInvoiceNumber();
   const depositAmount = Number(tenant.deposit_amount || 0);
   const depositPaid = Number(tenant.deposit_paid || 0);
@@ -6986,17 +7013,20 @@ async function createExitInvoice(tenantCode, data = {}) {
 
   const res = await query(
     `INSERT INTO exit_invoices
-      (exit_number, tenant_code, tenant_name, tenant_phone, tenant_national_id, tenant_move_in_date,
+      (exit_number, tenant_code, tenant_id, tenancy_id, tenant_name, tenant_phone, tenant_national_id, tenant_move_in_date,
        property_name, house_paybill_number, unit_label, status,
        lines, deductions_total, deposit_amount, deposit_paid, water_charges, deposit_refund,
        outstanding_balance, final_settlement, move_out_date, reason,
        rent_treatment, rent_charged_amount, pro_rated_days, rent_treatment_reason,
        deposit_treatment, deposit_applied_to_rent, deposit_applied_to_deductions, settlement_decision_reason,
        client_txn_id)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'Draft',$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'Draft',$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30)
      RETURNING *, move_out_date::text AS move_out_date`,
     [
-      exitNumber, tenant.tenant_code, tenant.name || null, tenant.phone_number || null,
+      exitNumber, tenant.tenant_code,
+      tenant.tenant_id || newSettlementId('TNT'),
+      tenant.active_tenancy_id || newSettlementId('TEN'),
+      tenant.name || null, tenant.phone_number || null,
       tenant.national_id || null, tenant.move_in_date || null,
       tenant.property_name || null,
       tenant.house_id || null, tenant.unit_label || tenant.tenant_code || null,
@@ -7038,11 +7068,16 @@ async function getExitInvoice(id) {
   };
 }
 
-async function listExitInvoices(tenantCode = null) {
-  const where = tenantCode ? ' WHERE tenant_code = $1' : '';
-  const params = tenantCode ? [tenantCode] : [];
+async function listExitInvoices(tenantCode = null, filters = {}) {
+  const where = [];
+  const params = [];
+  if (tenantCode) { where.push(`tenant_code = $${params.push(tenantCode)}`); }
+  // Exact ownership filters take precedence over the reusable unit label.
+  if (filters.tenant_id) { where.push(`tenant_id = $${params.push(filters.tenant_id)}`); }
+  if (filters.tenancy_id) { where.push(`tenancy_id = $${params.push(filters.tenancy_id)}`); }
+  const clause = where.length ? ` WHERE ${where.join(' AND ')}` : '';
   const res = await query(
-    `SELECT *, move_out_date::text AS move_out_date FROM exit_invoices${where} ORDER BY created_at DESC`,
+    `SELECT *, move_out_date::text AS move_out_date FROM exit_invoices${clause} ORDER BY created_at DESC`,
     params
   );
   return res.rows.map((r) => ({
@@ -7069,7 +7104,19 @@ async function updateExitInvoice(id, patch = {}) {
       code: 'EXIT_INVOICE_FINALIZED',
     };
   }
-  const tenant = await getTenant(existing.tenant_code);
+  if (patch.tenant_id && existing.tenant_id && String(patch.tenant_id) !== String(existing.tenant_id)) {
+    return { error: 'This draft belongs to a different tenant.', code: 'TENANT_ID_MISMATCH' };
+  }
+  if (patch.tenancy_id && existing.tenancy_id && String(patch.tenancy_id) !== String(existing.tenancy_id)) {
+    return { error: 'This draft belongs to a different tenancy.', code: 'TENANCY_ID_MISMATCH' };
+  }
+  // Only recompute from LIVE figures when this draft belongs to the current
+  // occupancy. A reused unit code must never pull a later occupant's balances.
+  const liveTenant = await getTenant(existing.tenant_code);
+  const ownsLiveTenancy = !!liveTenant
+    && (!existing.tenancy_id || existing.tenancy_id === liveTenant.active_tenancy_id)
+    && (!existing.tenant_id || existing.tenant_id === liveTenant.tenant_id);
+  const tenant = ownsLiveTenancy ? liveTenant : null;
   const summary = tenant ? await getTenantExitSummary(existing.tenant_code) : null;
   const lines = Array.isArray(patch.lines) ? patch.lines : existing.lines;
   const deductionsTotal = lines.reduce((s, l) => s + Number(l.amount || 0), 0);
@@ -7139,13 +7186,15 @@ async function updateExitInvoice(id, patch = {}) {
     const refundStatus = refundable > 0 ? 'pending' : 'no_refund_due';
     await query(
       `INSERT INTO deposit_refunds
-        (tenant_code, tenant_name, tenant_phone, tenant_national_id,
+        (tenant_code, tenant_id, tenancy_id, tenant_name, tenant_phone, tenant_national_id,
          exit_invoice_id, archive_id, deposit_amount, deposit_paid, deductions_total,
          deposit_applied_to_rent, deposit_applied_to_deductions, refundable_amount, remaining_amount,
          exit_date, refund_due_date, refund_status)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
        ON CONFLICT (exit_invoice_id) DO UPDATE SET
-         tenant_name = COALESCE(NULLIF(deposit_refunds.tenant_name, ''), EXCLUDED.tenant_name),
+          tenant_id = COALESCE(deposit_refunds.tenant_id, EXCLUDED.tenant_id),
+          tenancy_id = COALESCE(deposit_refunds.tenancy_id, EXCLUDED.tenancy_id),
+          tenant_name = COALESCE(NULLIF(deposit_refunds.tenant_name, ''), EXCLUDED.tenant_name),
          tenant_phone = COALESCE(NULLIF(deposit_refunds.tenant_phone, ''), EXCLUDED.tenant_phone),
          tenant_national_id = COALESCE(NULLIF(deposit_refunds.tenant_national_id, ''), EXCLUDED.tenant_national_id),
          deposit_amount = EXCLUDED.deposit_amount, deposit_paid = EXCLUDED.deposit_paid,
@@ -7156,7 +7205,8 @@ async function updateExitInvoice(id, patch = {}) {
          exit_date = EXCLUDED.exit_date, refund_due_date = EXCLUDED.refund_due_date,
          refund_status = EXCLUDED.refund_status`,
       [
-        updated.tenant_code, updated.tenant_name || null, updated.tenant_phone || null,
+        updated.tenant_code, updated.tenant_id || null, updated.tenancy_id || null,
+        updated.tenant_name || null, updated.tenant_phone || null,
         updated.tenant_national_id || null,
         updated.id, updated.archive_id || null,
         Number(updated.deposit_amount || 0), Number(updated.deposit_paid || 0),
@@ -7173,7 +7223,45 @@ async function finalizeExitInvoice(id, patch = {}, actor = null) {
   const existing = await getExitInvoice(id);
   if (!existing) return null;
   if (existing.status !== 'Draft') {
-    return { error: 'Exit invoice is already finalized' };
+    return { error: 'Exit invoice is already finalized', code: 'EXIT_ALREADY_FINALIZED' };
+  }
+  if (patch.tenant_id && existing.tenant_id && String(patch.tenant_id) !== String(existing.tenant_id)) {
+    return { error: 'This exit invoice belongs to a different tenant.', code: 'TENANT_ID_MISMATCH' };
+  }
+  if (patch.tenancy_id && existing.tenancy_id && String(patch.tenancy_id) !== String(existing.tenancy_id)) {
+    return { error: 'This exit invoice belongs to a different tenancy.', code: 'TENANCY_ID_MISMATCH' };
+  }
+  // Duplicate protection: only ONE live finalized settlement per tenancy.
+  if (existing.tenancy_id) {
+    const duplicate = await query(
+      `SELECT 1 FROM exit_invoices
+        WHERE tenancy_id = $1 AND status = 'Finalized'
+          AND exit_cancelled_at IS NULL AND id <> $2 LIMIT 1`,
+      [existing.tenancy_id, id]
+    );
+    if (duplicate.rowCount) {
+      return {
+        error: 'This tenancy already has a finalized exit. Open that settlement or cancel it before finalizing another.',
+        code: 'DUPLICATE_FINALIZED_EXIT',
+      };
+    }
+  }
+  // A live refund from another settlement of this same tenancy would mean the
+  // tenancy was already settled; never open a second one.
+  if (existing.tenancy_id) {
+    const refundDuplicate = await query(
+      `SELECT 1 FROM deposit_refunds
+        WHERE tenancy_id = $1 AND cancelled_at IS NULL
+          AND (exit_invoice_id IS NULL OR exit_invoice_id <> $2)
+        LIMIT 1`,
+      [existing.tenancy_id, id]
+    );
+    if (refundDuplicate.rowCount) {
+      return {
+        error: 'This tenancy already has a deposit refund. Open that settlement or cancel it before finalizing another.',
+        code: 'DUPLICATE_REFUND',
+      };
+    }
   }
   await query(
     `UPDATE exit_invoices SET status = 'Finalized', finalized_at = NOW(),
@@ -7203,13 +7291,15 @@ async function finalizeExitInvoice(id, patch = {}, actor = null) {
     const status = refundable > 0 ? 'pending' : 'no_refund_due';
     await query(
       `INSERT INTO deposit_refunds
-        (tenant_code, tenant_name, tenant_phone, tenant_national_id,
+        (tenant_code, tenant_id, tenancy_id, tenant_name, tenant_phone, tenant_national_id,
          exit_invoice_id, archive_id, deposit_amount, deposit_paid, deductions_total,
          deposit_applied_to_rent, deposit_applied_to_deductions, refundable_amount, remaining_amount,
          exit_date, refund_due_date, refund_status, created_by)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
        ON CONFLICT (exit_invoice_id) DO UPDATE SET
-         tenant_name = COALESCE(NULLIF(deposit_refunds.tenant_name, ''), EXCLUDED.tenant_name),
+          tenant_id = COALESCE(deposit_refunds.tenant_id, EXCLUDED.tenant_id),
+          tenancy_id = COALESCE(deposit_refunds.tenancy_id, EXCLUDED.tenancy_id),
+          tenant_name = COALESCE(NULLIF(deposit_refunds.tenant_name, ''), EXCLUDED.tenant_name),
          tenant_phone = COALESCE(NULLIF(deposit_refunds.tenant_phone, ''), EXCLUDED.tenant_phone),
          tenant_national_id = COALESCE(NULLIF(deposit_refunds.tenant_national_id, ''), EXCLUDED.tenant_national_id),
          deposit_amount = EXCLUDED.deposit_amount, deposit_paid = EXCLUDED.deposit_paid,
@@ -7220,7 +7310,8 @@ async function finalizeExitInvoice(id, patch = {}, actor = null) {
          exit_date = EXCLUDED.exit_date, refund_due_date = EXCLUDED.refund_due_date,
          refund_status = EXCLUDED.refund_status`,
       [
-        updated.tenant_code, updated.tenant_name || null, updated.tenant_phone || null,
+        updated.tenant_code, updated.tenant_id || null, updated.tenancy_id || null,
+        updated.tenant_name || null, updated.tenant_phone || null,
         updated.tenant_national_id || null,
         id, updated.archive_id || null,
         Number(updated.deposit_amount || 0), Number(updated.deposit_paid || 0),
@@ -7345,7 +7436,20 @@ async function amendFinalizedExitInvoice(id, patch = {}, actor = null) {
     };
   }
 
-  const tenant = await getTenant(existing.tenant_code);
+  // A finalized settlement is corrected from its own archive/live tenancy,
+  // never from the current occupant of a reused unit code.
+  let tenant = null;
+  if (existing.archive_id) {
+    const archived = await getTenancyArchive(existing.archive_id);
+    if (archived) tenant = { rent_amount: archived.rent_amount };
+  } else {
+    const live = await getTenant(existing.tenant_code);
+    if (live
+      && (!existing.tenancy_id || existing.tenancy_id === live.active_tenancy_id)
+      && (!existing.tenant_id || existing.tenant_id === live.tenant_id)) {
+      tenant = live;
+    }
+  }
   const rentBasis = Number(tenant?.rent_amount || existing.rent_charged_amount || 0);
 
   // ---- Deduction lines: add / edit / remove, duplicates refused ----------
@@ -7480,24 +7584,27 @@ async function amendFinalizedExitInvoice(id, patch = {}, actor = null) {
     // figures are recalculated (no duplicate refund can ever be created).
     await run(
       `INSERT INTO deposit_refunds
-        (tenant_code, exit_invoice_id, archive_id, deposit_amount, deposit_paid, deductions_total,
+        (tenant_code, tenant_id, tenancy_id, exit_invoice_id, archive_id, deposit_amount, deposit_paid, deductions_total,
          deposit_applied_to_rent, deposit_applied_to_deductions, refundable_amount,
          amount_refunded, amount_utilized, remaining_amount, exit_date, refund_due_date, refund_status, created_by)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
        ON CONFLICT (exit_invoice_id) DO UPDATE SET
          deposit_amount = EXCLUDED.deposit_amount, deposit_paid = EXCLUDED.deposit_paid,
          deductions_total = EXCLUDED.deductions_total,
          deposit_applied_to_rent = EXCLUDED.deposit_applied_to_rent,
          deposit_applied_to_deductions = EXCLUDED.deposit_applied_to_deductions,
          refundable_amount = EXCLUDED.refundable_amount,
-         amount_refunded = deposit_refunds.amount_refunded,
+          tenant_id = COALESCE(deposit_refunds.tenant_id, EXCLUDED.tenant_id),
+          tenancy_id = COALESCE(deposit_refunds.tenancy_id, EXCLUDED.tenancy_id),
+          amount_refunded = deposit_refunds.amount_refunded,
          amount_utilized = deposit_refunds.amount_utilized,
          remaining_amount = EXCLUDED.remaining_amount,
          exit_date = EXCLUDED.exit_date, refund_due_date = EXCLUDED.refund_due_date,
          refund_status = EXCLUDED.refund_status,
          updated_at = NOW()`,
       [
-        existing.tenant_code, Number(id), existing.archive_id || null,
+        existing.tenant_code, existing.tenant_id || null, existing.tenancy_id || null,
+        Number(id), existing.archive_id || null,
         Number(existing.deposit_amount || 0), Number(existing.deposit_paid || 0),
         linesTotal, 0, 0,
         Number(settlement.depositRefund.toFixed(2)),
@@ -7760,14 +7867,16 @@ async function archiveTenancy(tenantCode, options = {}) {
 
   const res = await query(
     `INSERT INTO tenancy_archive
-      (tenant_code, property_name, house_paybill_number, unit_label, tenant_name, phone_number, national_id,
+      (tenant_id, tenancy_id, tenant_code, property_name, house_paybill_number, unit_label, tenant_name, phone_number, national_id,
        guardian_name, guardian_id, guardian_phone, guardian_relationship,
        move_in_date, move_out_date, rent_amount, deposit_amount, deposit_paid, deposit_refund,
        opening_balance, final_balance, exit_reason, exit_invoice_number,
        payments, penalties, documents, message_logs, statements, inspections, exit_invoice, financial_snapshot, archived_by)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32)
      RETURNING id`,
     [
+      tenant.tenant_id || newSettlementId('TNT'),
+      tenant.active_tenancy_id || newSettlementId('TEN'),
       tenant.tenant_code,
       tenant.property_name || null,
       tenant.house_id || null,
@@ -7808,12 +7917,16 @@ async function archiveTenancy(tenantCode, options = {}) {
   // relinked by a future occupant of the same unit.
   await sealTenancyRows(tenantCode, archiveId);
 
-  // Deposit refunds raised during this exit belong to this tenancy as well
-  // (older refunds already carry their own archive_id).
+  // Deposit refunds raised during this exit belong to this tenancy as well.
+  // Bind by immutable tenancy identity, never by the reusable unit code.
   try {
     await query(
-      `UPDATE deposit_refunds SET archive_id = $1 WHERE archive_id IS NULL AND tenant_code = $2`,
-      [archiveId, tenantCode]
+      `UPDATE deposit_refunds
+          SET archive_id = $1
+        WHERE archive_id IS NULL
+          AND tenancy_id IS NOT NULL
+          AND tenancy_id = $2`,
+      [archiveId, tenant.active_tenancy_id || tenant.tenancy_id || null]
     );
   } catch (err) {
     console.error(`[Tenancy] deposit_refunds seal failed for ${tenantCode}:`, err.message);
@@ -7824,7 +7937,7 @@ async function archiveTenancy(tenantCode, options = {}) {
 
 async function getTenancyArchive(id) {
   const res = await query(
-    `SELECT id, tenant_code, property_name, house_paybill_number, unit_label, tenant_name, phone_number, national_id,
+    `SELECT id, tenant_id, tenancy_id, tenant_code, property_name, house_paybill_number, unit_label, tenant_name, phone_number, national_id,
        guardian_name, guardian_id, guardian_phone, guardian_relationship,
        move_in_date::text AS move_in_date, move_out_date::text AS move_out_date, rent_amount,
        deposit_amount, deposit_paid, deposit_refund, opening_balance, final_balance, exit_reason,
@@ -8444,6 +8557,29 @@ async function vacateTenancy(tenantCode, options = {}) {
     } catch (_) { /* fall through — archive with whatever exists */ }
   }
 
+  // Validate the linked settlement BEFORE writing an archive row. Management
+  // alone finalizes exits; vacating only binds an already-finalized invoice.
+  let boundInvoice = null;
+  if (options.exit_invoice_id) {
+    const bound = await query(
+      `SELECT id, status, tenancy_id FROM exit_invoices WHERE id = $1`,
+      [options.exit_invoice_id]
+    );
+    boundInvoice = bound.rows[0] || null;
+    if (!boundInvoice) {
+      return { error: 'The linked exit invoice no longer exists', code: 'EXIT_INVOICE_NOT_FOUND' };
+    }
+    if (boundInvoice.status !== 'Finalized') {
+      return { error: 'Finalize the exit invoice through the management action before marking the unit vacant.', code: 'EXIT_INVOICE_NOT_FINALIZED' };
+    }
+    if (boundInvoice.tenant_id && tenant.tenant_id && boundInvoice.tenant_id !== tenant.tenant_id) {
+      return { error: 'This exit invoice belongs to a different tenant and cannot be linked to this vacancy.', code: 'TENANT_MISMATCH' };
+    }
+    if (boundInvoice.tenancy_id && tenant.active_tenancy_id && boundInvoice.tenancy_id !== tenant.active_tenancy_id) {
+      return { error: 'This exit invoice belongs to a different tenancy and cannot be linked to this vacancy.', code: 'TENANCY_MISMATCH' };
+    }
+  }
+
   // Seal strays from EARLIER tenancies first (money dated before the previous
   // move-out that was recorded late) so the snapshot below contains only THIS
   // tenancy's rows.
@@ -8452,18 +8588,20 @@ async function vacateTenancy(tenantCode, options = {}) {
   const archive = await archiveTenancy(tenantCode, options);
   if (!archive) return null;
 
-  if (options.exit_invoice_id) {
-    // The exit may already have been finalized before the unit is marked
-    // vacant. Bind it to the archive either way, but never change a finalized
-    // settlement or steal an invoice already owned by an earlier tenancy.
+  if (boundInvoice) {
     await query(
       `UPDATE exit_invoices
-          SET archive_id = $1,
-              status = CASE WHEN status = 'Draft' THEN 'Finalized' ELSE status END,
-              finalized_by = COALESCE($3, finalized_by),
-              finalized_at = COALESCE(finalized_at, NOW())
-        WHERE id = $2 AND archive_id IS NULL AND status IN ('Draft', 'Finalized')`,
-      [archive.id, options.exit_invoice_id, options.archived_by || null]
+          SET archive_id = $1, updated_at = NOW()
+        WHERE id = $2 AND archive_id IS NULL`,
+      [archive.id, boundInvoice.id]
+    );
+    // The refund is part of the same finalized settlement and must be bound
+    // to the SAME archived tenancy, never to a later occupant of this code.
+    await query(
+      `UPDATE deposit_refunds
+          SET archive_id = $1, updated_at = NOW()
+        WHERE exit_invoice_id = $2 AND archive_id IS NULL`,
+      [archive.id, boundInvoice.id]
     );
   }
 
@@ -8516,6 +8654,7 @@ async function resetTenancyFinancials(tenantCode) {
   try { await voidTenantInvoices(tenantCode, 'system', 'New tenancy started'); } catch (_) {}
   await query(
     `UPDATE tenants SET
+       tenant_id = $2, active_tenancy_id = $3,
        arrears = 0, deposit_amount = 0, deposit_paid = 0,
        garbage_fee_amount = 0, garbage_fee_paid = 0,
        water_charge_amount = 0, water_charge_paid = 0,
@@ -8529,7 +8668,7 @@ async function resetTenancyFinancials(tenantCode) {
        first_billing_reason = NULL, first_billing_days = NULL,
        status = 'Active', updated_at = NOW()
      WHERE tenant_code = $1`,
-    [tenantCode]
+    [tenantCode, newSettlementId('TNT'), newSettlementId('TEN')]
   );
   return getTenant(tenantCode);
 }
@@ -8578,14 +8717,20 @@ async function listDepositRefunds({ status, tenant, house, search, sort, limit =
   const conditions = [];
   const params = [];
   let idx = 1;
+  // Finalized identity order: snapshot on the refund, then the archived
+  // tenancy, then the live tenant ONLY when the tenancy identity still matches.
+  // The last rule keeps legacy rows readable without letting a later occupant
+  // of a reused unit code inherit them.
+  const nameExpr = `COALESCE(NULLIF(dr.tenant_name, ''), NULLIF(ta.tenant_name, ''), CASE WHEN dr.tenancy_id IS NULL OR dr.tenancy_id = t.active_tenancy_id THEN t.name END)`;
+  const phoneExpr = `COALESCE(NULLIF(dr.tenant_phone, ''), NULLIF(ta.phone_number, ''), CASE WHEN dr.tenancy_id IS NULL OR dr.tenancy_id = t.active_tenancy_id THEN t.phone_number END)`;
   if (status && status !== 'all') { conditions.push(`dr.refund_status = $${idx++}`); params.push(status); }
-  if (tenant) { conditions.push(`(dr.tenant_code ILIKE $${idx} OR COALESCE(NULLIF(dr.tenant_name, ''), t.name) ILIKE $${idx})`); params.push(`%${tenant}%`); idx++; }
+  if (tenant) { conditions.push(`(dr.tenant_code ILIKE $${idx} OR ${nameExpr} ILIKE $${idx})`); params.push(`%${tenant}%`); idx++; }
   if (house) { conditions.push(`ei.house_paybill_number = $${idx++}`); params.push(house); }
-  if (search) { conditions.push(`(COALESCE(NULLIF(dr.tenant_name, ''), t.name) ILIKE $${idx} OR dr.tenant_code ILIKE $${idx} OR ei.exit_number ILIKE $${idx} OR dr.transaction_reference ILIKE $${idx})`); params.push(`%${search}%`); idx++; }
+  if (search) { conditions.push(`(${nameExpr} ILIKE $${idx} OR dr.tenant_code ILIKE $${idx} OR ei.exit_number ILIKE $${idx} OR dr.transaction_reference ILIKE $${idx})`); params.push(`%${search}%`); idx++; }
   const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
-  const orderMap = { 'due_asc': 'dr.refund_due_date ASC NULLS LAST', 'due_desc': 'dr.refund_due_date DESC NULLS LAST', 'exit_asc': 'dr.exit_date ASC NULLS LAST', 'exit_desc': 'dr.exit_date DESC NULLS LAST', 'amount_desc': 'dr.refundable_amount DESC', 'amount_asc': 'dr.refundable_amount ASC', 'tenant_asc': "COALESCE(NULLIF(dr.tenant_name, ''), t.name) ASC NULLS LAST", 'tenant_desc': "COALESCE(NULLIF(dr.tenant_name, ''), t.name) DESC NULLS LAST", 'status': `CASE dr.refund_status WHEN 'overdue' THEN 1 WHEN 'due_today' THEN 2 WHEN 'due_soon' THEN 3 WHEN 'pending' THEN 4 WHEN 'partially_refunded' THEN 5 WHEN 'refunded' THEN 6 WHEN 'no_refund_due' THEN 7 END`, 'newest': 'dr.created_at DESC', 'oldest': 'dr.created_at ASC' };
+  const orderMap = { 'due_asc': 'dr.refund_due_date ASC NULLS LAST', 'due_desc': 'dr.refund_due_date DESC NULLS LAST', 'exit_asc': 'dr.exit_date ASC NULLS LAST', 'exit_desc': 'dr.exit_date DESC NULLS LAST', 'amount_desc': 'dr.refundable_amount DESC', 'amount_asc': 'dr.refundable_amount ASC', 'tenant_asc': `${nameExpr} ASC NULLS LAST`, 'tenant_desc': `${nameExpr} DESC NULLS LAST`, 'status': `CASE dr.refund_status WHEN 'overdue' THEN 1 WHEN 'due_today' THEN 2 WHEN 'due_soon' THEN 3 WHEN 'pending' THEN 4 WHEN 'partially_refunded' THEN 5 WHEN 'refunded' THEN 6 WHEN 'no_refund_due' THEN 7 END`, 'newest': 'dr.created_at DESC', 'oldest': 'dr.created_at ASC' };
   const orderBy = orderMap[sort] || orderMap['status'];
-  const sql = `SELECT dr.*, COALESCE(NULLIF(dr.tenant_name, ''), t.name) AS tenant_name, COALESCE(NULLIF(dr.tenant_phone, ''), t.phone_number) AS tenant_phone, ei.exit_number, ei.house_paybill_number, ei.unit_label, ei.property_name FROM deposit_refunds dr LEFT JOIN tenants t ON t.tenant_code = dr.tenant_code LEFT JOIN exit_invoices ei ON ei.id = dr.exit_invoice_id ${where} ORDER BY ${orderBy} LIMIT $${idx++} OFFSET $${idx++}`;
+  const sql = `SELECT dr.*, ${nameExpr} AS tenant_name, ${phoneExpr} AS tenant_phone, ei.exit_number, ei.house_paybill_number, ei.unit_label, ei.property_name FROM deposit_refunds dr LEFT JOIN tenancy_archive ta ON ta.id = dr.archive_id LEFT JOIN tenants t ON t.tenant_code = dr.tenant_code LEFT JOIN exit_invoices ei ON ei.id = dr.exit_invoice_id ${where} ORDER BY ${orderBy} LIMIT $${idx++} OFFSET $${idx++}`;
   params.push(limit, offset);
   const res = await query(sql, params);
   return res.rows;
@@ -8600,7 +8745,10 @@ async function getDepositRefund(id) {
         OR (mp.tenant_code = dr.tenant_code AND mp.allocation_tenant_code IS NULL)
       )`;
   const depOrder = `ORDER BY (mp.reinstatement_id IS NOT NULL) DESC, mp.payment_date ASC, mp.id ASC LIMIT 1`;
-  const res = await query(`SELECT dr.*, COALESCE(NULLIF(dr.tenant_name, ''), t.name) AS tenant_name, COALESCE(NULLIF(dr.tenant_phone, ''), t.phone_number) AS tenant_phone, COALESCE(NULLIF(dr.tenant_national_id, ''), t.national_id) AS tenant_national_id, ei.exit_number, ei.house_paybill_number, ei.unit_label, ei.property_name, ei.deposit_amount AS ei_deposit_amount, ei.deposit_paid AS ei_deposit_paid, ei.deductions_total AS ei_deductions_total, ei.deposit_refund AS ei_deposit_refund, ei.outstanding_balance AS ei_outstanding_balance, ei.final_settlement AS ei_final_settlement, ei.lines AS ei_lines, ei.move_out_date AS ei_move_out_date, ei.deposit_treatment, ei.deposit_applied_to_rent AS ei_dep_applied_rent, ei.deposit_applied_to_deductions AS ei_dep_applied_ded, ei.rent_treatment, ei.rent_charged_amount, ei.pro_rated_days, (SELECT mp.mpesa_reference FROM payments mp WHERE ${depWhere} ${depOrder}) AS deposit_payment_reference, (SELECT mp.receipt_number FROM payments mp WHERE ${depWhere} ${depOrder}) AS deposit_payment_receipt, (SELECT mp.payment_date::text FROM payments mp WHERE ${depWhere} ${depOrder}) AS deposit_payment_date, (SELECT mp.amount FROM payments mp WHERE ${depWhere} ${depOrder}) AS deposit_payment_amount FROM deposit_refunds dr LEFT JOIN tenants t ON t.tenant_code = dr.tenant_code LEFT JOIN exit_invoices ei ON ei.id = dr.exit_invoice_id WHERE dr.id = $1`, [id]);
+  const nameExpr = `COALESCE(NULLIF(dr.tenant_name, ''), NULLIF(ta.tenant_name, ''), CASE WHEN dr.tenancy_id IS NULL OR dr.tenancy_id = t.active_tenancy_id THEN t.name END)`;
+  const phoneExpr = `COALESCE(NULLIF(dr.tenant_phone, ''), NULLIF(ta.phone_number, ''), CASE WHEN dr.tenancy_id IS NULL OR dr.tenancy_id = t.active_tenancy_id THEN t.phone_number END)`;
+  const nationalIdExpr = `COALESCE(NULLIF(dr.tenant_national_id, ''), NULLIF(ta.national_id, ''), CASE WHEN dr.tenancy_id IS NULL OR dr.tenancy_id = t.active_tenancy_id THEN t.national_id END)`;
+  const res = await query(`SELECT dr.*, ${nameExpr} AS tenant_name, ${phoneExpr} AS tenant_phone, ${nationalIdExpr} AS tenant_national_id, ei.exit_number, ei.house_paybill_number, ei.unit_label, ei.property_name, ei.deposit_amount AS ei_deposit_amount, ei.deposit_paid AS ei_deposit_paid, ei.deductions_total AS ei_deductions_total, ei.deposit_refund AS ei_deposit_refund, ei.outstanding_balance AS ei_outstanding_balance, ei.final_settlement AS ei_final_settlement, ei.lines AS ei_lines, ei.move_out_date AS ei_move_out_date, ei.deposit_treatment, ei.deposit_applied_to_rent AS ei_dep_applied_rent, ei.deposit_applied_to_deductions AS ei_dep_applied_ded, ei.rent_treatment, ei.rent_charged_amount, ei.pro_rated_days, (SELECT mp.mpesa_reference FROM payments mp WHERE ${depWhere} ${depOrder}) AS deposit_payment_reference, (SELECT mp.receipt_number FROM payments mp WHERE ${depWhere} ${depOrder}) AS deposit_payment_receipt, (SELECT mp.payment_date::text FROM payments mp WHERE ${depWhere} ${depOrder}) AS deposit_payment_date, (SELECT mp.amount FROM payments mp WHERE ${depWhere} ${depOrder}) AS deposit_payment_amount FROM deposit_refunds dr LEFT JOIN tenancy_archive ta ON ta.id = dr.archive_id LEFT JOIN tenants t ON t.tenant_code = dr.tenant_code LEFT JOIN exit_invoices ei ON ei.id = dr.exit_invoice_id WHERE dr.id = $1`, [id]);
   return res.rows[0] || null;
 }
 
@@ -8610,10 +8758,48 @@ async function getDepositRefundByExitInvoice(exitInvoiceId) {
 }
 
 async function updateDepositRefund(id, patch) {
+  const existing = await getDepositRefund(id);
+  if (!existing) return null;
+  // A cancelled/reinstated refund is permanently closed. A direct PUT must not
+  // be able to revive it after its deposit has been restored to the tenancy.
+  if (existing.refund_status === 'cancelled_reinstated') {
+    return { error: 'This refund was cancelled and the deposit reinstated. It cannot be edited or revived.', code: 'REFUND_CANCELLED' };
+  }
+  // Refund ownership is immutable. Callers cannot move a settlement between
+  // tenants/tenancies by editing it, even through the admin endpoint.
+  if (patch.tenant_id && existing.tenant_id && String(patch.tenant_id) !== String(existing.tenant_id)) {
+    return { error: 'This refund belongs to a different tenant.', code: 'TENANT_ID_MISMATCH' };
+  }
+  if (patch.tenancy_id && existing.tenancy_id && String(patch.tenancy_id) !== String(existing.tenancy_id)) {
+    return { error: 'This refund belongs to a different tenancy.', code: 'TENANCY_ID_MISMATCH' };
+  }
+  if (patch.archive_id != null && patch.archive_id !== existing.archive_id && existing.tenancy_id) {
+    const a = (await query(`SELECT tenant_id, tenancy_id FROM tenancy_archive WHERE id = $1`, [patch.archive_id])).rows[0];
+    if (!a || (a.tenancy_id && a.tenancy_id !== existing.tenancy_id)
+      || (a.tenant_id && a.tenant_id !== existing.tenant_id)) {
+      return { error: 'This refund cannot be bound to a different tenancy archive.', code: 'TENANCY_ID_MISMATCH' };
+    }
+  }
+  // A paid/partially-paid state may only exist on the one live refund for this
+  // tenancy. This closes the direct PUT path as well as recordDepositRefund.
+  const marksPaid = ['refunded', 'partially_refunded'].includes(patch.refund_status)
+    || (patch.amount_refunded != null && Number(patch.amount_refunded) > 0);
+  if (marksPaid && existing.tenancy_id) {
+    const duplicate = await query(
+      `SELECT 1 FROM deposit_refunds
+        WHERE tenancy_id = $1 AND id <> $2 AND cancelled_at IS NULL
+          AND (amount_refunded > 0 OR refund_status IN ('refunded', 'partially_refunded'))
+        LIMIT 1`,
+      [existing.tenancy_id, id]
+    );
+    if (duplicate.rowCount) {
+      return { error: 'A refund has already been recorded for this tenancy. Use the existing refund record.', code: 'DUPLICATE_REFUND' };
+    }
+  }
   const fields = []; const vals = []; let idx = 1;
   const allowed = ['refund_status', 'amount_refunded', 'remaining_amount', 'refund_date', 'refund_time', 'payment_method', 'transaction_reference', 'remarks', 'refunded_by', 'archive_id'];
   for (const k of allowed) { if (patch[k] !== undefined) { fields.push(`${k} = $${idx++}`); vals.push(patch[k]); } }
-  if (fields.length === 0) return getDepositRefund(id);
+  if (fields.length === 0) return existing;
   fields.push(`updated_at = NOW()`); vals.push(id);
   await query(`UPDATE deposit_refunds SET ${fields.join(', ')} WHERE id = $${idx}`, vals);
   return getDepositRefund(id);
@@ -8624,6 +8810,20 @@ async function recordDepositRefund(id, { amount, paymentMethod, transactionRefer
   if (!existing) return { error: 'Deposit refund record not found' };
   if (existing.refund_status === 'cancelled_reinstated') {
     return { error: 'This refund was cancelled and the deposit reinstated. It cannot receive refund payments.', code: 'REFUND_CANCELLED' };
+  }
+  // One tenancy may have only one live refund settlement. Partial refunds are
+  // recorded on that same row; a second row for the tenancy is a duplicate.
+  if (existing.tenancy_id) {
+    const duplicate = await query(
+      `SELECT 1 FROM deposit_refunds
+        WHERE tenancy_id = $1 AND id <> $2 AND cancelled_at IS NULL
+          AND (amount_refunded > 0 OR refund_status IN ('refunded', 'partially_refunded'))
+        LIMIT 1`,
+      [existing.tenancy_id, id]
+    );
+    if (duplicate.rowCount) {
+      return { error: 'A refund has already been recorded for this tenancy. Use the existing refund record.', code: 'DUPLICATE_REFUND' };
+    }
   }
   const increment = Math.round(Number(amount || 0) * 100) / 100;
   if (!(increment > 0)) return { error: 'Refund amount must be greater than zero.', code: 'INVALID_AMOUNT' };
@@ -8639,7 +8839,12 @@ async function recordDepositRefund(id, { amount, paymentMethod, transactionRefer
   // never be paid out again (no double disbursement of the same balance).
   const utilized = Number(existing.amount_utilized || 0);
   const newTotal = previouslyRefunded + increment;
-  if (newTotal + utilized > refundable) return { error: `Refund amount exceeds outstanding balance. Outstanding: ${Math.max(0, refundable - previouslyRefunded - utilized)}` };
+  if (newTotal + utilized > refundable) {
+    return {
+      error: `Refund amount exceeds outstanding balance. Outstanding: ${Math.max(0, refundable - previouslyRefunded - utilized)}`,
+      code: 'ABOVE_AVAILABLE_REFUND',
+    };
+  }
   const remaining = Math.max(0, r2(refundable - newTotal - utilized));
   const status = remaining <= 0 ? 'refunded' : 'partially_refunded';
   const updated = await updateDepositRefund(id, { refund_status: status, amount_refunded: newTotal, remaining_amount: remaining, payment_method: paymentMethod || null, transaction_reference: transactionReference || null, refund_date: refundDate || new Date().toISOString().slice(0, 10), refund_time: refundTime || new Date().toISOString().slice(11, 19), remarks: remarks || null, refunded_by: actor || null });
@@ -8684,8 +8889,37 @@ async function getDepositRefundSummary() {
 }
 
 async function createDepositRefund(data) {
-  const res = await query(`INSERT INTO deposit_refunds (tenant_code, exit_invoice_id, archive_id, deposit_amount, deposit_paid, deductions_total, deposit_applied_to_rent, deposit_applied_to_deductions, refundable_amount, remaining_amount, exit_date, refund_due_date, refund_status, created_by) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) ON CONFLICT (exit_invoice_id) DO UPDATE SET refundable_amount = EXCLUDED.refundable_amount, remaining_amount = EXCLUDED.remaining_amount, updated_at = NOW() RETURNING *`,
-    [data.tenant_code, data.exit_invoice_id, data.archive_id || null, data.deposit_amount || 0, data.deposit_paid || 0, data.deductions_total || 0, data.deposit_applied_to_rent || 0, data.deposit_applied_to_deductions || 0, data.refundable_amount || 0, data.remaining_amount || data.refundable_amount || 0, data.exit_date || null, data.refund_due_date || null, data.refund_status || 'pending', data.created_by || null]);
+  const num = (value, fallback) => (value != null ? Number(value) : Number(fallback || 0));
+  // The linked FINALIZED exit invoice is the only trusted source of tenant and
+  // tenancy ownership. Callers cannot attach a refund to a different tenant.
+  const invoice = await getExitInvoice(data.exit_invoice_id);
+  if (!invoice) return null;
+  if (invoice.status !== 'Finalized') {
+    return { error: 'Deposit refunds can only be raised from a finalized exit invoice', code: 'EXIT_NOT_FINALIZED' };
+  }
+  const existingForInvoice = await getDepositRefundByExitInvoice(invoice.id);
+  if (existingForInvoice) return { ...existingForInvoice, _alreadyExists: true };
+  if (invoice.tenancy_id) {
+    const duplicate = await query(
+      `SELECT 1 FROM deposit_refunds
+        WHERE tenancy_id = $1 AND cancelled_at IS NULL AND exit_invoice_id <> $2 LIMIT 1`,
+      [invoice.tenancy_id, invoice.id]
+    );
+    if (duplicate.rowCount) {
+      return { error: 'A live deposit refund already exists for this tenancy', code: 'DUPLICATE_REFUND' };
+    }
+  }
+  const res = await query(`INSERT INTO deposit_refunds (tenant_code, tenant_id, tenancy_id, exit_invoice_id, archive_id, deposit_amount, deposit_paid, deductions_total, deposit_applied_to_rent, deposit_applied_to_deductions, refundable_amount, remaining_amount, exit_date, refund_due_date, refund_status, created_by) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) ON CONFLICT (exit_invoice_id) DO UPDATE SET tenant_id = COALESCE(deposit_refunds.tenant_id, EXCLUDED.tenant_id), tenancy_id = COALESCE(deposit_refunds.tenancy_id, EXCLUDED.tenancy_id), refundable_amount = EXCLUDED.refundable_amount, remaining_amount = EXCLUDED.remaining_amount, updated_at = NOW() RETURNING *`,
+    [invoice.tenant_code, invoice.tenant_id || null, invoice.tenancy_id || null,
+      invoice.id, data.archive_id || invoice.archive_id || null,
+      num(data.deposit_amount, invoice.deposit_amount),
+      num(data.deposit_paid, invoice.deposit_paid),
+      num(data.deductions_total, invoice.deductions_total),
+      num(data.deposit_applied_to_rent, 0), num(data.deposit_applied_to_deductions, 0),
+      num(data.refundable_amount, invoice.deposit_refund),
+      num(data.remaining_amount, num(data.refundable_amount, invoice.deposit_refund)),
+      data.exit_date || invoice.move_out_date || null, data.refund_due_date || null,
+      data.refund_status || 'pending', data.created_by || null]);
   return res.rows[0];
 }
 
@@ -9017,18 +9251,20 @@ async function applyDepositRefundUtilization(refundId, {
       const ins = await run(
         `INSERT INTO deposit_refund_utilizations
           (utilization_ref, batch_ref, deposit_refund_id, exit_invoice_id, exit_number,
-           original_tenant_code, source_house_paybill, source_unit,
-           destination_tenant_code, destination_house_paybill, destination_unit,
+           original_tenant_code, original_tenant_id, original_tenancy_id, source_house_paybill, source_unit,
+           destination_tenant_code, destination_tenant_id, destination_tenancy_id, destination_house_paybill, destination_unit,
            amount_utilized, allocation_breakdown, utilization_date,
            owner_authorization, approved_by, notes,
            original_deposit_reference, original_deposit_receipt, original_deposit_date,
            previous_outstanding, remaining_outstanding, settlement_mode, settlement_label, idempotency_key)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29)
          RETURNING *`,
         [
           ref, batchRef, Number(refundId), refund.exit_invoice_id || null, refund.exit_number || null,
-          refund.tenant_code, refund.house_paybill_number || null, refund.unit_label || refund.tenant_code,
-          d.tenant_code, d.house_paybill || null, d.unit || null,
+          refund.tenant_code, refund.tenant_id || null, refund.tenancy_id || null,
+          refund.house_paybill_number || null, refund.unit_label || refund.tenant_code,
+          d.tenant_code, tenant?.tenant_id || null, tenant?.active_tenancy_id || null,
+          d.house_paybill || null, d.unit || null,
           d.amount_utilized, JSON.stringify(sim.allocation), utilDate,
           String(authorization).trim(), approver, notes || null,
           depPay ? depPay.mpesa_reference || null : null,

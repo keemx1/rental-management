@@ -92,6 +92,29 @@ router.get('/', async (req, res) => {
   }
 });
 
+// Standalone creation is management-only and always derives ownership from the
+// linked finalized exit invoice. Callers cannot choose a tenant/tenancy here.
+router.post('/', requireAdmin, async (req, res) => {
+  try {
+    const refund = await store.createDepositRefund(req.body || {});
+    if (!refund) return res.status(404).json({ error: 'Finalized exit invoice not found' });
+    if (refund.error) {
+      const status = ['DUPLICATE_REFUND', 'EXIT_NOT_FINALIZED'].includes(refund.code) ? 409 : 400;
+      return res.status(status).json({ error: refund.error, code: refund.code });
+    }
+    await store.logAudit({
+      actor: req.user?.username,
+      action: 'deposit_refund_created',
+      entityType: 'deposit_refund',
+      entityId: String(refund.id),
+      details: { exit_invoice_id: refund.exit_invoice_id, tenancy_id: refund.tenancy_id },
+    });
+    res.status(201).json({ refund });
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to create deposit refund: ' + err.message });
+  }
+});
+
 router.get('/summary', async (req, res) => {
   try {
     const summary = await store.getDepositRefundSummary();
@@ -361,7 +384,8 @@ router.get('/:id/exit-invoice', async (req, res) => {
   }
 });
 
-router.post('/:id/record-refund', async (req, res) => {
+// Recording an actual deposit refund is a management-only financial action.
+router.post('/:id/record-refund', requireAdmin, async (req, res) => {
   try {
     const { amount, payment_method, transaction_reference, refund_date, refund_time, remarks } = req.body || {};
     const result = await store.recordDepositRefund(req.params.id, {
@@ -373,7 +397,12 @@ router.post('/:id/record-refund', async (req, res) => {
       remarks,
       actor: req.user?.username,
     });
-    if (result.error) return res.status(400).json({ error: result.error });
+    if (result.error) {
+      // Preserve the established API contract: record-refund validation errors
+      // are 400. The code field still distinguishes duplicate/cancelled/over-
+      // payment cases for the UI and audit trail.
+      return res.status(400).json({ error: result.error, code: result.code });
+    }
     await store.logAudit({
       actor: req.user?.username,
       action: 'deposit_refund_recorded',
@@ -387,10 +416,11 @@ router.post('/:id/record-refund', async (req, res) => {
   }
 });
 
-router.put('/:id', async (req, res) => {
+router.put('/:id', requireAdmin, async (req, res) => {
   try {
     const refund = await store.updateDepositRefund(req.params.id, req.body);
     if (!refund) return res.status(404).json({ error: 'Deposit refund not found' });
+    if (refund.error) return res.status(409).json({ error: refund.error, code: refund.code });
     await store.logAudit({
       actor: req.user?.username,
       action: 'deposit_refund_updated',
