@@ -730,6 +730,12 @@ CREATE TABLE IF NOT EXISTS exit_invoices (
   id SERIAL PRIMARY KEY,
   exit_number VARCHAR(32) NOT NULL UNIQUE,
   tenant_code VARCHAR(32) NOT NULL,
+  -- Permanent identity snapshot: finalized settlements never copy a later
+  -- occupant's details just because the unit code was re-let.
+  tenant_name VARCHAR(128) NULL,
+  tenant_phone VARCHAR(64) NULL,
+  tenant_national_id VARCHAR(64) NULL,
+  tenant_move_in_date DATE NULL,
   property_name VARCHAR(128) NULL,
   house_paybill_number VARCHAR(32) NULL REFERENCES houses(paybill_number) ON DELETE SET NULL,
   unit_label VARCHAR(64) NULL,
@@ -1215,6 +1221,11 @@ CREATE INDEX IF NOT EXISTS idx_sal_ded_month ON salary_deductions (salary_month)
 CREATE TABLE IF NOT EXISTS deposit_refunds (
   id SERIAL PRIMARY KEY,
   tenant_code VARCHAR(64) NOT NULL,
+  -- Permanent identity snapshot from the finalized exit (never re-read from
+  -- the live tenant row when a unit is re-let).
+  tenant_name VARCHAR(128) NULL,
+  tenant_phone VARCHAR(64) NULL,
+  tenant_national_id VARCHAR(64) NULL,
   exit_invoice_id INTEGER UNIQUE NOT NULL,
   archive_id INTEGER NULL,
 

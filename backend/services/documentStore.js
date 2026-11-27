@@ -896,9 +896,10 @@ function buildExitInvoiceHtml(invoice, tenant = {}, depositPayment = null) {
     unit_label: invoice.unit_label || tenant.unit_label || tenant.tenant_code || '',
     property_name: invoice.property_name || tenant.property_name || '',
     house_paybill: invoice.house_paybill_number || tenant.house_id || tenant.house_paybill_number || '—',
-    national_id: tenant.national_id || '—',
-    phone_number: tenant.phone_number || '—',
-    move_in_date: tenant.move_in_date ? formatDate(tenant.move_in_date, { monthFull: true }) : '—',
+    national_id: invoice.tenant_national_id || tenant.national_id || '—',
+    phone_number: invoice.tenant_phone || tenant.phone_number || '—',
+    move_in_date: invoice.tenant_move_in_date || tenant.move_in_date
+      ? formatDate(invoice.tenant_move_in_date || tenant.move_in_date, { monthFull: true }) : '—',
     move_out_date: invoice.move_out_date ? formatDate(invoice.move_out_date, { monthFull: true }) : '—',
     reason_box: voidBox + (invoice.reason
       ? `<div class="reason-box"><strong>Exit Reason:</strong> ${invoice.reason}</div>`

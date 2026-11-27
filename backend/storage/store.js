@@ -2421,9 +2421,13 @@ async function createDocument({
 
 async function getDocument(id) {
   const res = await query(
-    `SELECT d.*, d.doc_date::text AS doc_date, t.name AS tenant_name, t.phone_number AS tenant_phone, h.house_name AS house_name
+    `SELECT d.*, d.doc_date::text AS doc_date,
+            COALESCE(NULLIF(a.tenant_name, ''), t.name) AS tenant_name,
+            COALESCE(NULLIF(a.phone_number, ''), t.phone_number) AS tenant_phone,
+            h.house_name AS house_name
      FROM documents d
      LEFT JOIN tenants t ON t.tenant_code = d.tenant_code
+     LEFT JOIN tenancy_archive a ON a.id = d.tenancy_id
      LEFT JOIN houses h ON h.paybill_number = d.house_paybill_number
      WHERE d.id = $1`,
     [id]
@@ -2535,7 +2539,7 @@ async function listDocuments({ doc_type, tenant_code, house_paybill_number, from
     values.push(to);
   }
   if (q) {
-    conditions.push(`(d.title ILIKE $${index} OR d.doc_number ILIKE $${index} OR d.unit_label ILIKE $${index} OR COALESCE(t.name, '') ILIKE $${index})`);
+    conditions.push(`(d.title ILIKE $${index} OR d.doc_number ILIKE $${index} OR d.unit_label ILIKE $${index} OR COALESCE(NULLIF(a.tenant_name, ''), t.name, '') ILIKE $${index})`);
     values.push(`%${q}%`);
     index++;
   }
@@ -2548,14 +2552,19 @@ async function listDocuments({ doc_type, tenant_code, house_paybill_number, from
     `SELECT COUNT(*) AS total
      FROM documents d
      LEFT JOIN tenants t ON t.tenant_code = d.tenant_code
+     LEFT JOIN tenancy_archive a ON a.id = d.tenancy_id
      ${whereSql}`,
     values
   );
 
   const rowsRes = await query(
-    `SELECT d.*, d.doc_date::text AS doc_date, t.name AS tenant_name, t.phone_number AS tenant_phone, h.house_name AS house_name
+    `SELECT d.*, d.doc_date::text AS doc_date,
+            COALESCE(NULLIF(a.tenant_name, ''), t.name) AS tenant_name,
+            COALESCE(NULLIF(a.phone_number, ''), t.phone_number) AS tenant_phone,
+            h.house_name AS house_name
      FROM documents d
      LEFT JOIN tenants t ON t.tenant_code = d.tenant_code
+     LEFT JOIN tenancy_archive a ON a.id = d.tenancy_id
      LEFT JOIN houses h ON h.paybill_number = d.house_paybill_number
      ${whereSql}
      ORDER BY d.doc_date DESC NULLS LAST, d.id DESC
@@ -5624,7 +5633,7 @@ async function buildMonthlyReportData(month, housePaybill) {
 
   // Exit invoices finalized this month (cancelled exits excluded — their
   // settlement was nullified by Cancel Exit / Reinstate Tenancy)
-  let exitQ = `SELECT ei.*, t.name AS tenant_name FROM exit_invoices ei LEFT JOIN tenants t ON ei.tenant_code = t.tenant_code WHERE ei.finalized_at >= $1 AND ei.finalized_at < $2 AND ei.exit_cancelled_at IS NULL`;
+  let exitQ = `SELECT ei.*, COALESCE(NULLIF(ei.tenant_name, ''), t.name) AS tenant_name FROM exit_invoices ei LEFT JOIN tenants t ON ei.tenant_code = t.tenant_code WHERE ei.finalized_at >= $1 AND ei.finalized_at < $2 AND ei.exit_cancelled_at IS NULL`;
   const exitParams = [monthStart, monthEnd];
   if (housePaybill) {
     exitQ += ` AND ei.house_paybill_number = $3`;
@@ -6977,16 +6986,19 @@ async function createExitInvoice(tenantCode, data = {}) {
 
   const res = await query(
     `INSERT INTO exit_invoices
-      (exit_number, tenant_code, property_name, house_paybill_number, unit_label, status,
+      (exit_number, tenant_code, tenant_name, tenant_phone, tenant_national_id, tenant_move_in_date,
+       property_name, house_paybill_number, unit_label, status,
        lines, deductions_total, deposit_amount, deposit_paid, water_charges, deposit_refund,
        outstanding_balance, final_settlement, move_out_date, reason,
        rent_treatment, rent_charged_amount, pro_rated_days, rent_treatment_reason,
        deposit_treatment, deposit_applied_to_rent, deposit_applied_to_deductions, settlement_decision_reason,
        client_txn_id)
-     VALUES ($1,$2,$3,$4,$5,'Draft',$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'Draft',$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28)
      RETURNING *, move_out_date::text AS move_out_date`,
     [
-      exitNumber, tenant.tenant_code, tenant.property_name || null,
+      exitNumber, tenant.tenant_code, tenant.name || null, tenant.phone_number || null,
+      tenant.national_id || null, tenant.move_in_date || null,
+      tenant.property_name || null,
       tenant.house_id || null, tenant.unit_label || tenant.tenant_code || null,
       JSON.stringify(lines), Number(deductionsTotal.toFixed(2)),
       depositAmount, depositPaid, waterCharges,
@@ -7127,11 +7139,15 @@ async function updateExitInvoice(id, patch = {}) {
     const refundStatus = refundable > 0 ? 'pending' : 'no_refund_due';
     await query(
       `INSERT INTO deposit_refunds
-        (tenant_code, exit_invoice_id, archive_id, deposit_amount, deposit_paid, deductions_total,
+        (tenant_code, tenant_name, tenant_phone, tenant_national_id,
+         exit_invoice_id, archive_id, deposit_amount, deposit_paid, deductions_total,
          deposit_applied_to_rent, deposit_applied_to_deductions, refundable_amount, remaining_amount,
          exit_date, refund_due_date, refund_status)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
        ON CONFLICT (exit_invoice_id) DO UPDATE SET
+         tenant_name = COALESCE(NULLIF(deposit_refunds.tenant_name, ''), EXCLUDED.tenant_name),
+         tenant_phone = COALESCE(NULLIF(deposit_refunds.tenant_phone, ''), EXCLUDED.tenant_phone),
+         tenant_national_id = COALESCE(NULLIF(deposit_refunds.tenant_national_id, ''), EXCLUDED.tenant_national_id),
          deposit_amount = EXCLUDED.deposit_amount, deposit_paid = EXCLUDED.deposit_paid,
          deductions_total = EXCLUDED.deductions_total,
          deposit_applied_to_rent = EXCLUDED.deposit_applied_to_rent,
@@ -7140,7 +7156,9 @@ async function updateExitInvoice(id, patch = {}) {
          exit_date = EXCLUDED.exit_date, refund_due_date = EXCLUDED.refund_due_date,
          refund_status = EXCLUDED.refund_status`,
       [
-        updated.tenant_code, updated.id, updated.archive_id || null,
+        updated.tenant_code, updated.tenant_name || null, updated.tenant_phone || null,
+        updated.tenant_national_id || null,
+        updated.id, updated.archive_id || null,
         Number(updated.deposit_amount || 0), Number(updated.deposit_paid || 0),
         Number(updated.deductions_total || 0),
         0, 0,
@@ -7161,9 +7179,15 @@ async function finalizeExitInvoice(id, patch = {}, actor = null) {
     `UPDATE exit_invoices SET status = 'Finalized', finalized_at = NOW(),
        finalized_by = COALESCE($4, finalized_by),
        move_out_date = COALESCE($2, move_out_date), reason = COALESCE($3, reason),
+       tenant_name = COALESCE(NULLIF(tenant_name, ''), $5),
+       tenant_phone = COALESCE(NULLIF(tenant_phone, ''), $6),
+       tenant_national_id = COALESCE(NULLIF(tenant_national_id, ''), $7),
+       tenant_move_in_date = COALESCE(tenant_move_in_date, $8),
        updated_at = NOW()
      WHERE id = $1`,
-    [id, patch.move_out_date || null, patch.reason != null ? patch.reason : null, actor || null]
+    [id, patch.move_out_date || null, patch.reason != null ? patch.reason : null, actor || null,
+      existing.tenant_name || null, existing.tenant_phone || null,
+      existing.tenant_national_id || null, existing.tenant_move_in_date || null]
   );
 
   const updated = await getExitInvoice(id);
@@ -7179,11 +7203,15 @@ async function finalizeExitInvoice(id, patch = {}, actor = null) {
     const status = refundable > 0 ? 'pending' : 'no_refund_due';
     await query(
       `INSERT INTO deposit_refunds
-        (tenant_code, exit_invoice_id, archive_id, deposit_amount, deposit_paid, deductions_total,
+        (tenant_code, tenant_name, tenant_phone, tenant_national_id,
+         exit_invoice_id, archive_id, deposit_amount, deposit_paid, deductions_total,
          deposit_applied_to_rent, deposit_applied_to_deductions, refundable_amount, remaining_amount,
          exit_date, refund_due_date, refund_status, created_by)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
        ON CONFLICT (exit_invoice_id) DO UPDATE SET
+         tenant_name = COALESCE(NULLIF(deposit_refunds.tenant_name, ''), EXCLUDED.tenant_name),
+         tenant_phone = COALESCE(NULLIF(deposit_refunds.tenant_phone, ''), EXCLUDED.tenant_phone),
+         tenant_national_id = COALESCE(NULLIF(deposit_refunds.tenant_national_id, ''), EXCLUDED.tenant_national_id),
          deposit_amount = EXCLUDED.deposit_amount, deposit_paid = EXCLUDED.deposit_paid,
          deductions_total = EXCLUDED.deductions_total,
          deposit_applied_to_rent = EXCLUDED.deposit_applied_to_rent,
@@ -7192,7 +7220,9 @@ async function finalizeExitInvoice(id, patch = {}, actor = null) {
          exit_date = EXCLUDED.exit_date, refund_due_date = EXCLUDED.refund_due_date,
          refund_status = EXCLUDED.refund_status`,
       [
-        updated.tenant_code, id, updated.archive_id || null,
+        updated.tenant_code, updated.tenant_name || null, updated.tenant_phone || null,
+        updated.tenant_national_id || null,
+        id, updated.archive_id || null,
         Number(updated.deposit_amount || 0), Number(updated.deposit_paid || 0),
         Number(updated.deductions_total || 0),
         Number(updated.deposit_applied_to_rent || 0), Number(updated.deposit_applied_to_deductions || 0),
@@ -8423,8 +8453,16 @@ async function vacateTenancy(tenantCode, options = {}) {
   if (!archive) return null;
 
   if (options.exit_invoice_id) {
+    // The exit may already have been finalized before the unit is marked
+    // vacant. Bind it to the archive either way, but never change a finalized
+    // settlement or steal an invoice already owned by an earlier tenancy.
     await query(
-      `UPDATE exit_invoices SET archive_id = $1, status = 'Finalized', finalized_by = COALESCE($3, finalized_by), finalized_at = COALESCE(finalized_at, NOW()) WHERE id = $2 AND status = 'Draft'`,
+      `UPDATE exit_invoices
+          SET archive_id = $1,
+              status = CASE WHEN status = 'Draft' THEN 'Finalized' ELSE status END,
+              finalized_by = COALESCE($3, finalized_by),
+              finalized_at = COALESCE(finalized_at, NOW())
+        WHERE id = $2 AND archive_id IS NULL AND status IN ('Draft', 'Finalized')`,
       [archive.id, options.exit_invoice_id, options.archived_by || null]
     );
   }
@@ -8541,13 +8579,13 @@ async function listDepositRefunds({ status, tenant, house, search, sort, limit =
   const params = [];
   let idx = 1;
   if (status && status !== 'all') { conditions.push(`dr.refund_status = $${idx++}`); params.push(status); }
-  if (tenant) { conditions.push(`(dr.tenant_code ILIKE $${idx} OR t.name ILIKE $${idx})`); params.push(`%${tenant}%`); idx++; }
+  if (tenant) { conditions.push(`(dr.tenant_code ILIKE $${idx} OR COALESCE(NULLIF(dr.tenant_name, ''), t.name) ILIKE $${idx})`); params.push(`%${tenant}%`); idx++; }
   if (house) { conditions.push(`ei.house_paybill_number = $${idx++}`); params.push(house); }
-  if (search) { conditions.push(`(t.name ILIKE $${idx} OR dr.tenant_code ILIKE $${idx} OR ei.exit_number ILIKE $${idx} OR dr.transaction_reference ILIKE $${idx})`); params.push(`%${search}%`); idx++; }
+  if (search) { conditions.push(`(COALESCE(NULLIF(dr.tenant_name, ''), t.name) ILIKE $${idx} OR dr.tenant_code ILIKE $${idx} OR ei.exit_number ILIKE $${idx} OR dr.transaction_reference ILIKE $${idx})`); params.push(`%${search}%`); idx++; }
   const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
-  const orderMap = { 'due_asc': 'dr.refund_due_date ASC NULLS LAST', 'due_desc': 'dr.refund_due_date DESC NULLS LAST', 'exit_asc': 'dr.exit_date ASC NULLS LAST', 'exit_desc': 'dr.exit_date DESC NULLS LAST', 'amount_desc': 'dr.refundable_amount DESC', 'amount_asc': 'dr.refundable_amount ASC', 'tenant_asc': 't.name ASC NULLS LAST', 'tenant_desc': 't.name DESC NULLS LAST', 'status': `CASE dr.refund_status WHEN 'overdue' THEN 1 WHEN 'due_today' THEN 2 WHEN 'due_soon' THEN 3 WHEN 'pending' THEN 4 WHEN 'partially_refunded' THEN 5 WHEN 'refunded' THEN 6 WHEN 'no_refund_due' THEN 7 END`, 'newest': 'dr.created_at DESC', 'oldest': 'dr.created_at ASC' };
+  const orderMap = { 'due_asc': 'dr.refund_due_date ASC NULLS LAST', 'due_desc': 'dr.refund_due_date DESC NULLS LAST', 'exit_asc': 'dr.exit_date ASC NULLS LAST', 'exit_desc': 'dr.exit_date DESC NULLS LAST', 'amount_desc': 'dr.refundable_amount DESC', 'amount_asc': 'dr.refundable_amount ASC', 'tenant_asc': "COALESCE(NULLIF(dr.tenant_name, ''), t.name) ASC NULLS LAST", 'tenant_desc': "COALESCE(NULLIF(dr.tenant_name, ''), t.name) DESC NULLS LAST", 'status': `CASE dr.refund_status WHEN 'overdue' THEN 1 WHEN 'due_today' THEN 2 WHEN 'due_soon' THEN 3 WHEN 'pending' THEN 4 WHEN 'partially_refunded' THEN 5 WHEN 'refunded' THEN 6 WHEN 'no_refund_due' THEN 7 END`, 'newest': 'dr.created_at DESC', 'oldest': 'dr.created_at ASC' };
   const orderBy = orderMap[sort] || orderMap['status'];
-  const sql = `SELECT dr.*, t.name AS tenant_name, t.phone_number AS tenant_phone, ei.exit_number, ei.house_paybill_number, ei.unit_label, ei.property_name FROM deposit_refunds dr LEFT JOIN tenants t ON t.tenant_code = dr.tenant_code LEFT JOIN exit_invoices ei ON ei.id = dr.exit_invoice_id ${where} ORDER BY ${orderBy} LIMIT $${idx++} OFFSET $${idx++}`;
+  const sql = `SELECT dr.*, COALESCE(NULLIF(dr.tenant_name, ''), t.name) AS tenant_name, COALESCE(NULLIF(dr.tenant_phone, ''), t.phone_number) AS tenant_phone, ei.exit_number, ei.house_paybill_number, ei.unit_label, ei.property_name FROM deposit_refunds dr LEFT JOIN tenants t ON t.tenant_code = dr.tenant_code LEFT JOIN exit_invoices ei ON ei.id = dr.exit_invoice_id ${where} ORDER BY ${orderBy} LIMIT $${idx++} OFFSET $${idx++}`;
   params.push(limit, offset);
   const res = await query(sql, params);
   return res.rows;
@@ -8562,7 +8600,7 @@ async function getDepositRefund(id) {
         OR (mp.tenant_code = dr.tenant_code AND mp.allocation_tenant_code IS NULL)
       )`;
   const depOrder = `ORDER BY (mp.reinstatement_id IS NOT NULL) DESC, mp.payment_date ASC, mp.id ASC LIMIT 1`;
-  const res = await query(`SELECT dr.*, t.name AS tenant_name, t.phone_number AS tenant_phone, t.national_id AS tenant_national_id, ei.exit_number, ei.house_paybill_number, ei.unit_label, ei.property_name, ei.deposit_amount AS ei_deposit_amount, ei.deposit_paid AS ei_deposit_paid, ei.deductions_total AS ei_deductions_total, ei.deposit_refund AS ei_deposit_refund, ei.outstanding_balance AS ei_outstanding_balance, ei.final_settlement AS ei_final_settlement, ei.lines AS ei_lines, ei.move_out_date AS ei_move_out_date, ei.deposit_treatment, ei.deposit_applied_to_rent AS ei_dep_applied_rent, ei.deposit_applied_to_deductions AS ei_dep_applied_ded, ei.rent_treatment, ei.rent_charged_amount, ei.pro_rated_days, (SELECT mp.mpesa_reference FROM payments mp WHERE ${depWhere} ${depOrder}) AS deposit_payment_reference, (SELECT mp.receipt_number FROM payments mp WHERE ${depWhere} ${depOrder}) AS deposit_payment_receipt, (SELECT mp.payment_date::text FROM payments mp WHERE ${depWhere} ${depOrder}) AS deposit_payment_date, (SELECT mp.amount FROM payments mp WHERE ${depWhere} ${depOrder}) AS deposit_payment_amount FROM deposit_refunds dr LEFT JOIN tenants t ON t.tenant_code = dr.tenant_code LEFT JOIN exit_invoices ei ON ei.id = dr.exit_invoice_id WHERE dr.id = $1`, [id]);
+  const res = await query(`SELECT dr.*, COALESCE(NULLIF(dr.tenant_name, ''), t.name) AS tenant_name, COALESCE(NULLIF(dr.tenant_phone, ''), t.phone_number) AS tenant_phone, COALESCE(NULLIF(dr.tenant_national_id, ''), t.national_id) AS tenant_national_id, ei.exit_number, ei.house_paybill_number, ei.unit_label, ei.property_name, ei.deposit_amount AS ei_deposit_amount, ei.deposit_paid AS ei_deposit_paid, ei.deductions_total AS ei_deductions_total, ei.deposit_refund AS ei_deposit_refund, ei.outstanding_balance AS ei_outstanding_balance, ei.final_settlement AS ei_final_settlement, ei.lines AS ei_lines, ei.move_out_date AS ei_move_out_date, ei.deposit_treatment, ei.deposit_applied_to_rent AS ei_dep_applied_rent, ei.deposit_applied_to_deductions AS ei_dep_applied_ded, ei.rent_treatment, ei.rent_charged_amount, ei.pro_rated_days, (SELECT mp.mpesa_reference FROM payments mp WHERE ${depWhere} ${depOrder}) AS deposit_payment_reference, (SELECT mp.receipt_number FROM payments mp WHERE ${depWhere} ${depOrder}) AS deposit_payment_receipt, (SELECT mp.payment_date::text FROM payments mp WHERE ${depWhere} ${depOrder}) AS deposit_payment_date, (SELECT mp.amount FROM payments mp WHERE ${depWhere} ${depOrder}) AS deposit_payment_amount FROM deposit_refunds dr LEFT JOIN tenants t ON t.tenant_code = dr.tenant_code LEFT JOIN exit_invoices ei ON ei.id = dr.exit_invoice_id WHERE dr.id = $1`, [id]);
   return res.rows[0] || null;
 }
 
