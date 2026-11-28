@@ -13,7 +13,7 @@ import { stagePhoto, stagedMediaFor, markMediaSynced } from './offline-media.js'
 import { detectWaterAnomaly } from './water-anomaly.js';
 import { prepareAgreementFiles } from './agreement-scan.js';
 
- const GEHM_VERSION = 'v108';
+ const GEHM_VERSION = 'v109';
 try { console.log(`[GEHM] app ${GEHM_VERSION} loaded`); } catch (_) {}
 try {
   const vEl = document.getElementById('gehm-version');
@@ -6554,6 +6554,19 @@ async function parsePaymentMessageFlow() {
       return;
     }
     if (hint) hint.style.color = '';
+
+    // An older-dated or different-paybill M-Pesa message is NOT proof that the
+    // money belongs to this rent cycle. Block approval until management verifies.
+    if (Array.isArray(result.verification_warnings) && result.verification_warnings.length) {
+      const lines = result.verification_warnings.map(w => `• ${w.message || w.code}`).join('<br>');
+      if (hint) {
+        hint.innerHTML = `<b>Verification required before approval</b><br>${lines}`;
+        hint.style.color = '#b45309';
+      }
+      if (approveBtn) approveBtn.disabled = true;
+      lastParsedPayment = null;
+      return;
+    }
 
     const matches = result.matches || [];
     if (!matches.length) {

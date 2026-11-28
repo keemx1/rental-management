@@ -356,6 +356,7 @@ function parseMpesaMessage(raw) {
   const tenantCodeMatch = text.match(/\bT\d{3,}\b/i);
   const houseNumberMatch = text.match(/\b(?:house|unit)\s*[:\-]?\s*([A-Za-z0-9\-]+)\b/i);
   const accountNumberMatch = text.match(/#([A-Z0-9]+(?:-[A-Z0-9]+)*)/i);
+  const paybillAccountMatch = text.match(/\b(?:L|T)?(\d{4,9})#([A-Z0-9-]+)/i);
 
   // Reference: try known patterns first, then fallback
   let mpesa_reference = null;
@@ -417,8 +418,39 @@ function parseMpesaMessage(raw) {
     payment_date,
     tenant_code: tenantCodeMatch ? tenantCodeMatch[0].toUpperCase() : null,
     house_number: houseNumberMatch ? houseNumberMatch[1] : null,
+    paybill_number: paybillAccountMatch ? paybillAccountMatch[1] : null,
     accountNumber: accountNumberMatch ? accountNumberMatch[1] : null,
   };
+}
+
+const parseMoney = (v) => Math.round((Number(v) || 0) * 100) / 100;
+
+// An M-Pesa message carries the TRANSACTION date. It is not proof that the
+// money belongs to the tenant's CURRENT rent cycle. Never silently present an
+// older-dated or different-paybill transaction as a paid current cycle.
+function parseVerificationWarnings(parsed, tenant, paybillMatches = []) {
+  const warnings = [];
+  if (!tenant) return warnings;
+  const cycle = tenant.rent_due_date ? String(tenant.rent_due_date).slice(0, 7) : null;
+  const paymentMonth = parsed.payment_date ? String(parsed.payment_date).slice(0, 7) : null;
+  if (cycle && paymentMonth && paymentMonth < cycle) {
+    warnings.push({
+      code: 'payment_date_before_cycle',
+      message: `Message date ${parsed.payment_date} predates the current ${cycle} rent cycle. Verify the owning tenancy/billing period before treating this as a current-cycle receipt.`,
+    });
+  } else if (cycle && paymentMonth && paymentMonth > cycle) {
+    warnings.push({
+      code: 'payment_date_after_cycle',
+      message: `Message date ${parsed.payment_date} is after the current ${cycle} rent cycle. Confirm which billing period this receipt settles.`,
+    });
+  }
+  if (parsed.paybill_number && !paybillMatches.some((m) => String(m.id || m.tenant_code) === String(tenant.id || tenant.tenant_code))) {
+    warnings.push({
+      code: 'paybill_mismatch',
+      message: `Paybill ${parsed.paybill_number} in the message is not registered for ${tenant.tenant_code}. Verify the receiving account before approval.`,
+    });
+  }
+  return warnings;
 }
 
 function buildPaymentMessage(tenant, payment, pendingPenalties, waterInvoices = []) {
@@ -476,6 +508,24 @@ function buildPaymentMessage(tenant, payment, pendingPenalties, waterInvoices = 
   let maintenanceSettled = 0;
   let otherSettled = 0;
 
+  // A genuine previous-cycle overpayment (credit balance / unconsumed advance)
+  // is real money already held for this tenant. The preview must include it or
+  // it reports a false "fully paid" / wrong arrears (A302 class).
+  const carriedCredit = parseMoney(
+    Math.max(0, Number(tenant.credit_balance || 0))
+    + Math.max(0, Number(tenant.advance_rent_balance || 0))
+  );
+  let creditRemaining = carriedCredit;
+  let creditAgreementSettled = 0;
+  let creditArrearsSettled = 0;
+  let creditPenaltySettled = 0;
+  let creditMaintenanceSettled = 0;
+  let creditOtherSettled = 0;
+  let creditGarbageSettled = 0;
+  let creditWaterSettled = 0;
+  let creditRentSettled = 0;
+  let creditDepositSettled = 0;
+
   const agreementOutstanding = Number(tenant.agreement_outstanding || 0);
   if (agreementOutstanding > 0 && remaining > 0) {
     agreementSettled = Math.min(agreementOutstanding, remaining);
@@ -522,15 +572,43 @@ function buildPaymentMessage(tenant, payment, pendingPenalties, waterInvoices = 
     remaining -= depositSettled;
   }
 
-  const futureAgreement = Math.max(0, agreementOutstanding - agreementSettled);
-  const futureArrears = Math.max(0, currentArrears - arrearsSettled);
-  const futurePenalties = Math.max(0, penaltyTotal - penaltySettled);
-  const futureMaintenance = Math.max(0, maintenanceTotal - maintenanceSettled);
-  const futureOther = Math.max(0, otherTotal - otherSettled);
-  const futureGarbage = Math.max(0, garbageFeeShortfall - garbageFeeSettled);
-  const futureWater = Math.max(0, totalWaterOwed - waterSettled);
-  const futureRent = Math.max(0, remainingRentForMonth - rentSettled);
-  const futureDeposit = Math.max(0, depositShortfall - depositSettled);
+  // Apply the carried credit to whatever the receipt left outstanding, using
+  // the same settlement order. This is a preview only — no balances are moved.
+  const creditSteps = [
+    ['Agreement', agreementOutstanding - agreementSettled],
+    ['Arrears', currentArrears - arrearsSettled],
+    ['Penalty', penaltyTotal - penaltySettled],
+    ['Maintenance', maintenanceTotal - maintenanceSettled],
+    ['Other', otherTotal - otherSettled],
+    ['Garbage', garbageFeeShortfall - garbageFeeSettled],
+    ['Water', totalWaterOwed - waterSettled],
+    ['Rent', remainingRentForMonth - rentSettled],
+    ['Deposit', depositShortfall - depositSettled],
+  ];
+  for (const [bucket, outstanding] of creditSteps) {
+    if (creditRemaining <= 0 || outstanding <= 0) continue;
+    const applied = Math.min(parseMoney(outstanding), creditRemaining);
+    creditRemaining = parseMoney(creditRemaining - applied);
+    if (bucket === 'Agreement') creditAgreementSettled += applied;
+    else if (bucket === 'Arrears') creditArrearsSettled += applied;
+    else if (bucket === 'Penalty') creditPenaltySettled += applied;
+    else if (bucket === 'Maintenance') creditMaintenanceSettled += applied;
+    else if (bucket === 'Other') creditOtherSettled += applied;
+    else if (bucket === 'Garbage') creditGarbageSettled += applied;
+    else if (bucket === 'Water') creditWaterSettled += applied;
+    else if (bucket === 'Rent') creditRentSettled += applied;
+    else if (bucket === 'Deposit') creditDepositSettled += applied;
+  }
+
+  const futureAgreement = Math.max(0, agreementOutstanding - agreementSettled - creditAgreementSettled);
+  const futureArrears = Math.max(0, currentArrears - arrearsSettled - creditArrearsSettled);
+  const futurePenalties = Math.max(0, penaltyTotal - penaltySettled - creditPenaltySettled);
+  const futureMaintenance = Math.max(0, maintenanceTotal - maintenanceSettled - creditMaintenanceSettled);
+  const futureOther = Math.max(0, otherTotal - otherSettled - creditOtherSettled);
+  const futureGarbage = Math.max(0, garbageFeeShortfall - garbageFeeSettled - creditGarbageSettled);
+  const futureWater = Math.max(0, totalWaterOwed - waterSettled - creditWaterSettled);
+  const futureRent = Math.max(0, remainingRentForMonth - rentSettled - creditRentSettled);
+  const futureDeposit = Math.max(0, depositShortfall - depositSettled - creditDepositSettled);
   const futureOutstanding = futureAgreement + futureArrears + futurePenalties + futureMaintenance + futureOther + futureGarbage + futureWater + futureRent + futureDeposit;
   // "Rent Due for <month>" = the month's billing at FULL charge amounts
   // (rent + garbage + the water due with this month's rent) - what the tenant's
@@ -597,8 +675,21 @@ function buildPaymentMessage(tenant, payment, pendingPenalties, waterInvoices = 
   if (garbageFeeSettled > 0) allocParts.push(`Garbage Fee: KES ${garbageFeeSettled.toLocaleString('en-KE', { maximumFractionDigits: 0 })}`);
   if (waterSettled > 0) allocParts.push(`Water Charges: KES ${waterSettled.toLocaleString('en-KE', { maximumFractionDigits: 0 })}`);
   if (rentSettled > 0) allocParts.push(`Monthly Rent: KES ${rentSettled.toLocaleString('en-KE', { maximumFractionDigits: 0 })}`);
+  const creditParts = [];
+  if (creditAgreementSettled > 0) creditParts.push(`Agreement Fee: KES ${creditAgreementSettled.toLocaleString('en-KE', { maximumFractionDigits: 0 })}`);
+  if (creditArrearsSettled > 0) creditParts.push(`Arrears: KES ${creditArrearsSettled.toLocaleString('en-KE', { maximumFractionDigits: 0 })}`);
+  if (creditPenaltySettled > 0) creditParts.push(`Penalties: KES ${creditPenaltySettled.toLocaleString('en-KE', { maximumFractionDigits: 0 })}`);
+  if (creditMaintenanceSettled > 0) creditParts.push(`Maintenance Invoices: KES ${creditMaintenanceSettled.toLocaleString('en-KE', { maximumFractionDigits: 0 })}`);
+  if (creditOtherSettled > 0) creditParts.push(`Other Charges: KES ${creditOtherSettled.toLocaleString('en-KE', { maximumFractionDigits: 0 })}`);
+  if (creditGarbageSettled > 0) creditParts.push(`Garbage Fee: KES ${creditGarbageSettled.toLocaleString('en-KE', { maximumFractionDigits: 0 })}`);
+  if (creditWaterSettled > 0) creditParts.push(`Water Charges: KES ${creditWaterSettled.toLocaleString('en-KE', { maximumFractionDigits: 0 })}`);
+  if (creditRentSettled > 0) creditParts.push(`Monthly Rent: KES ${creditRentSettled.toLocaleString('en-KE', { maximumFractionDigits: 0 })}`);
+  if (creditDepositSettled > 0) creditParts.push(`Deposit: KES ${creditDepositSettled.toLocaleString('en-KE', { maximumFractionDigits: 0 })}`);
   if (allocParts.length > 0) {
     msg += ` Your payment has been allocated as follows: ${allocParts.join(' and ')}.`;
+  }
+  if (creditParts.length > 0) {
+    msg += ` Your carried credit of KES ${parseMoney(carriedCredit).toLocaleString('en-KE', { maximumFractionDigits: 0 })} has been applied as follows: ${creditParts.join(' and ')}.`;
   }
 
   if (futureOutstanding > 0) {
@@ -694,22 +785,16 @@ router.post('/parse-message', async (req, res) => {
     // Derive billing_period from tenant's rent_due_date.
     // The billing period is always the month of rent_due_date — the payment date
     // only determines whether it's early or late, not which month it covers.
+    // A date/paybill that conflicts with this cycle is surfaced as a WARNING:
+    // the operator must verify before approving (never silently retag it).
     if (suggestedTenant && suggestedTenant.rent_due_date) {
       previewPayment.billing_period = String(suggestedTenant.rent_due_date).slice(0, 7);
     }
 
-    const previewTenant = suggestedTenant;
-
-    const generated_message = previewTenant && parsed.amount
-      ? await (async () => {
-          const hasRentPaymentBefore = await store.hasApprovedRentPaymentFor(previewTenant.id);
-          const depositShortfall = Math.max(0, Number(previewTenant.deposit_amount || 0) - Number(previewTenant.deposit_paid || 0));
-          if (!hasRentPaymentBefore && depositShortfall > 0) {
-            return buildNewTenancyConfirmation(previewTenant, previewPayment, buildOnboardingPreview(previewTenant, parsed.amount));
-          }
-          return buildPaymentMessage(previewTenant, previewPayment, await store.listPendingPenalties(previewTenant.id), await store.listOutstandingWaterInvoices(previewTenant.tenant_code).catch(() => []));
-        })()
-      : null;
+    const paybillMatches = parsed.paybill_number
+      ? await store.findTenantsForPaymentLookup({ paybillNumber: parsed.paybill_number })
+      : [];
+    const verification_warnings = parseVerificationWarnings(parsed, suggestedTenant, paybillMatches);
 
     let duplicate = null;
     if (parsed.mpesa_reference) {
@@ -731,12 +816,26 @@ router.post('/parse-message', async (req, res) => {
       }
     }
 
+    // A duplicate must never regenerate a fresh "fully paid" confirmation.
+    const generated_message = !duplicate && suggestedTenant && parsed.amount
+      ? await (async () => {
+          const hasRentPaymentBefore = await store.hasApprovedRentPaymentFor(suggestedTenant.id);
+          const depositShortfall = Math.max(0, Number(suggestedTenant.deposit_amount || 0) - Number(suggestedTenant.deposit_paid || 0));
+          if (!hasRentPaymentBefore && depositShortfall > 0) {
+            return buildNewTenancyConfirmation(suggestedTenant, previewPayment, buildOnboardingPreview(suggestedTenant, parsed.amount));
+          }
+          return buildPaymentMessage(suggestedTenant, previewPayment, await store.listPendingPenalties(suggestedTenant.id), await store.listOutstandingWaterInvoices(suggestedTenant.tenant_code).catch(() => []));
+        })()
+      : null;
+
     res.json({
       parsed,
       matches,
       suggested_tenant: suggestedTenant,
       generated_message,
       duplicate,
+      verification_warnings,
+      requires_verification: verification_warnings.length > 0,
       outstanding_invoices: suggestedTenant
         ? await store.listOutstandingRegisterInvoices(suggestedTenant.tenant_code).catch(() => [])
         : [],
