@@ -282,31 +282,19 @@ async function seedOpeningAdvance(tenantCode, amount) {
   const rent = Number(tenant.rent_amount || 0);
   if (rent <= 0 || amount <= 0) return null;
 
-  const now = new Date();
-  const currentMonthStart = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-01`;
-  const fullMonths = Math.floor(amount / rent);
-  const partial = Number((amount - fullMonths * rent).toFixed(2));
-
-  let advanceUntil = null;
-  if (fullMonths > 0) {
-    advanceUntil = addMonths(currentMonthStart, fullMonths - 1);
-  }
-  if (partial > 0) {
-    const partialMonthStart = fullMonths > 0 ? addMonths(currentMonthStart, fullMonths) : currentMonthStart;
-    const d = new Date(partialMonthStart + 'T12:00:00');
-    const daysInMonth = new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate();
-    const coveredDays = Math.ceil((partial / rent) * daysInMonth);
-    const partialDate = new Date(d.getFullYear(), d.getMonth(), Math.min(coveredDays, daysInMonth));
-    advanceUntil = partialDate.toISOString().slice(0, 10);
-  }
+  const cycle = tenant.rent_due_date
+    ? String(tenant.rent_due_date).slice(0, 7)
+    : new Date().toISOString().slice(0, 7);
+  const coverage = computeAdvanceCoverage(amount, rent, cycle);
+  const fullMonths = Math.max(0, Math.floor(Math.max(0, amount - coverage.balance) / rent));
 
   await updateTenant(tenantCode, {
     rent_paid_this_month: Math.min(rent, amount),
-    advance_rent_until: advanceUntil,
-    advance_rent_balance: partial,
+    advance_rent_until: coverage.until,
+    advance_rent_balance: coverage.balance,
   });
 
-  return { advanceRentUntil: advanceUntil, advanceRentBalance: partial, fullMonths };
+  return { advanceRentUntil: coverage.until, advanceRentBalance: coverage.balance, fullMonths };
 }
 
 async function updateTenant(id, patch, run) {
@@ -1133,18 +1121,22 @@ async function approvePaymentOnce(id) {
     const overpayment = allocation ? Math.max(0, Number(allocation.overpayment || 0)) : 0;
     await run(`UPDATE payments SET overpayment_amount = $2, allocation_breakdown = $3 WHERE id = $1`, [id, overpayment, allocation ? JSON.stringify(allocation) : null]);
 
-    // CRITICAL FIX: If there is an overpayment, automatically convert it to
-    // advance rent on the tenant so it covers future billing cycles.
-    // The excess is added to advance_rent_balance and advance_rent_until is
-    // set to cover the next billing period.
+    // Genuine previous-cycle overpayment → next rent cycle (28 Nov 2026 fix).
+    // The whole pool is consumed into exact monthly coverage at approval time:
+    // a full rent closes the next month (day-01 marker) and ONLY the real
+    // remainder stays in advance_rent_balance. This stops rollover/reconcile
+    // from reading a full credit as "partial" and billing the tenant again.
     if (overpayment > 0 && payment.payment_type !== 'deposit') {
       const tenantAfterAlloc = await getTenant(payment.tenant_id, run);
-      const currentAdvance = Number(tenantAfterAlloc.advance_rent_balance || 0);
-      const newAdvanceBalance = currentAdvance + overpayment;
-      const nextPeriod = nextMonthKey(currentMonth);
-      const daysInMonth = new Date(Number(nextPeriod.split('-')[0]), Number(nextPeriod.split('-')[1]), 0).getDate();
-      const newAdvanceUntil = `${nextPeriod}-${String(daysInMonth).padStart(2, '0')}`;
-
+      const rent = Number(tenantAfterAlloc.rent_amount || 0);
+      const combinedAdvance = Number(tenantAfterAlloc.advance_rent_balance || 0) + overpayment;
+      let newAdvanceUntil = tenantAfterAlloc.advance_rent_until || null;
+      let newAdvanceBalance = combinedAdvance;
+      if (rent > 0) {
+        const coverage = computeAdvanceCoverage(combinedAdvance, rent, nextAdvanceStart(tenantAfterAlloc, billingPeriod));
+        newAdvanceUntil = furthestAdvanceUntil(newAdvanceUntil, coverage.until);
+        newAdvanceBalance = coverage.balance;
+      }
       await run(
         `UPDATE tenants SET advance_rent_balance = $2, advance_rent_until = $3, updated_at = NOW() WHERE tenant_code = $1`,
         [payment.tenant_id, newAdvanceBalance, newAdvanceUntil]
@@ -1200,15 +1192,38 @@ function approxEqual(a, b) {
   return Math.abs(Number(a || 0) - Number(b || 0)) < 0.005;
 }
 
+function allocationOf(p) {
+  let bd = p ? p.allocation_breakdown : null;
+  try { if (typeof bd === 'string') bd = JSON.parse(bd); } catch (_) { bd = null; }
+  return bd && typeof bd === 'object' ? bd : null;
+}
+
 // Rent-directed portion of one approved payment: the allocation snapshot's
 // rent share when present, else the full amount (legacy rows predate
 // allocation snapshots — preserved as-is).
 function rentDirectedAmount(p) {
   const amt = Number((p && p.amount) || 0);
-  let bd = p ? p.allocation_breakdown : null;
-  try { if (typeof bd === 'string') bd = JSON.parse(bd); } catch (_) { bd = null; }
+  const bd = allocationOf(p);
   if (bd && bd.rentSettled !== undefined && bd.rentSettled !== null) return Number(bd.rentSettled) || 0;
   return amt;
+}
+
+// Money that actually settled rent-cycle charges. A receipt can be typed
+// "rent" yet contain a deposit/agreement portion; counting that portion as a
+// charge payment creates a FALSE opening credit (C201: -10,800). Deposits and
+// agreement fees are shown in history but never billed in the monthly cycle.
+function chargePaymentAmount(p) {
+  const amt = Number((p && p.amount) || 0);
+  if (p && p.internal_utilization) return 0;
+  const bd = allocationOf(p);
+  if (!bd) return amt;
+  const deposit = Math.max(0, Number(bd.depositSettled || 0));
+  const agreement = Math.max(0, Number(bd.agreementSettled || 0));
+  // Legacy snapshots without any settlement fields are preserved as-is.
+  const hasBreakdown = ['rentSettled', 'depositSettled', 'garbageFeeSettled',
+    'waterSettled', 'arrearsSettled', 'penaltySettled'].some((k) => bd[k] !== undefined && bd[k] !== null);
+  if (!hasBreakdown) return amt;
+  return roundMoney(Math.max(0, amt - deposit - agreement));
 }
 
 // Billing month a payment belongs to: the approval-time billing_period when
@@ -1220,6 +1235,105 @@ function billingMonthOfPayment(p) {
     return `${pd.getFullYear()}-${String(pd.getMonth() + 1).padStart(2, '0')}`;
   }
   return String(pd || '').slice(0, 7);
+}
+
+// ── Advance coverage helpers (transaction truth, 28 Nov 2026) ───────────────
+// advance_rent_until uses day 01 as the marker for a FULLY covered month and a
+// later day for exact partial coverage. Approval used to write the LAST day of
+// the next month, which rollover/reconciliation read as "partial" — so a full
+// rent credit never closed the cycle and only the small remainder was deducted.
+// These helpers make approval, manual resolution and all display surfaces use
+// the same exact-day convention.
+function daysInMonthKey(mk) {
+  const [y, m] = String(mk).slice(0, 7).split('-').map(Number);
+  return new Date(y, m, 0).getDate();
+}
+
+function advanceCoverageEndDate(until) {
+  if (!until) return '';
+  const prefix = String(until).slice(0, 7);
+  const day = Number(String(until).slice(8, 10)) || 1;
+  return `${prefix}-${String(day <= 1 ? daysInMonthKey(prefix) : day).padStart(2, '0')}`;
+}
+
+function furthestAdvanceUntil(a, b) {
+  if (!a) return b || null;
+  if (!b) return a;
+  return advanceCoverageEndDate(a) >= advanceCoverageEndDate(b) ? a : b;
+}
+
+/**
+ * Consume an advance pool into exact monthly coverage.
+ * A full rent amount closes the starting month (marker = day 01, balance drops
+ * by one rent). The remainder covers exact days of the following month.
+ */
+function computeAdvanceCoverage(totalAdvance, rentAmount, startMonthKey) {
+  const rent = Number(rentAmount || 0);
+  let remaining = roundMoney(Math.max(0, Number(totalAdvance || 0)));
+  if (!(rent > 0) || !(remaining > 0)) return { until: null, balance: remaining };
+
+  let cursor = String(startMonthKey || '').slice(0, 7);
+  if (!/^\d{4}-\d{2}$/.test(cursor)) return { until: null, balance: remaining };
+  let until = null;
+  let fullMonths = 0;
+  let guard = 0;
+  while (remaining + 0.005 >= rent && guard++ < 240) {
+    until = `${cursor}-01`;
+    remaining = roundMoney(remaining - rent);
+    cursor = nextMonthKey(cursor);
+    fullMonths++;
+  }
+  if (remaining > 0.005) {
+    if (fullMonths > 0) {
+      // The last FULL month keeps the day-01 marker. The unspent remainder
+      // belongs to the following month and is reported as its partial credit.
+      // Overwriting the marker with a day-01 "partial" would falsely present a
+      // fully covered month again (EX403's 200 remainder).
+      until = until || `${cursor}-01`;
+    } else {
+      const days = daysInMonthKey(cursor);
+      // Day 01 is reserved for a whole covered month; a partial period that
+      // covers only the first day uses day 02.
+      const coveredDays = Math.min(days, Math.max(2, Math.ceil((remaining / rent) * days)));
+      until = `${cursor}-${String(coveredDays).padStart(2, '0')}`;
+    }
+  }
+  return { until, balance: roundMoney(remaining) };
+}
+
+// First month not already covered by the stored marker. Used so a new genuine
+// overpayment extends coverage instead of rewinding or double-counting it.
+function nextAdvanceStart(tenant, billingPeriod) {
+  const cycle = /^\d{4}-\d{2}$/.test(String(billingPeriod || ''))
+    ? String(billingPeriod)
+    : (tenant?.rent_due_date ? String(tenant.rent_due_date).slice(0, 7) : new Date().toISOString().slice(0, 7));
+  const candidate = `${nextMonthKey(cycle)}-01`;
+  const marker = tenant?.advance_rent_until;
+  if (!marker) return candidate;
+  const prefix = String(marker).slice(0, 7);
+  const day = Number(String(marker).slice(8, 10)) || 1;
+  const markerStart = day <= 1 ? `${nextMonthKey(prefix)}-01` : `${prefix}-01`;
+  return markerStart > candidate ? markerStart : candidate;
+}
+
+// Amount of the advance pool that genuinely applies to a given billing period.
+// A future/full-month marker means the rent was already consumed at approval —
+// only the partial remainder in the marker month is a current-period credit.
+function advanceAppliedForPeriod(tenant, period) {
+  const balance = Number(tenant?.advance_rent_balance || 0);
+  const rent = Number(tenant?.rent_amount || 0);
+  const marker = tenant?.advance_rent_until;
+  if (!marker) return 0;
+  const prefix = String(marker).slice(0, 7);
+  const day = Number(String(marker).slice(8, 10)) || 1;
+  if (day <= 1) {
+    if (period === prefix) return rent;
+    // A day-01 marker after a full month leaves the remainder in advance
+    // balance; it applies to the NEXT month only, not every later month.
+    if (period === nextMonthKey(prefix)) return balance;
+    return 0;
+  }
+  return period === prefix ? balance : 0;
 }
 
 function validatePaymentSync(tenant, expected, allocation) {
@@ -2136,104 +2250,66 @@ async function allocateAdvanceRent(tenantCode, excessAmount, selectedMonths = nu
   const rentAmount = Number(tenant.rent_amount || 0);
   if (rentAmount <= 0) return null;
 
-  const rentPaidThisMonth = Number(tenant.rent_paid_this_month || 0);
-  const remainingThisMonth = Math.max(0, rentAmount - rentPaidThisMonth);
+  // The overpayment was already added to the advance pool at approval. Resolve
+  // it by CONSUMING that pool — never add the same genuine money twice.
+  const available = roundMoney(Number(tenant.advance_rent_balance || 0));
+  const requested = roundMoney(Number(excessAmount || 0));
+  const amount = roundMoney(Math.min(requested, available));
+  if (amount <= 0) {
+    return {
+      allocation: [], advanceRentUntil: tenant.advance_rent_until || null,
+      partialAmount: 0, totalMonths: 0, excessAmount: 0,
+      requestedAmount: requested, availableAdvance: available,
+    };
+  }
 
-  let leftover = excessAmount;
-  const allocation = [];
-  const now = new Date();
-  const currentMonthStart = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-01`;
   const MONTHS = ['January','February','March','April','May','June','July','August','September','October','November','December'];
-
-  // 1) Cover any remaining current-month rent first
-  if (remainingThisMonth > 0 && leftover > 0) {
-    const settle = Math.min(remainingThisMonth, leftover);
-    allocation.push({ month: `${MONTHS[now.getMonth()]} ${now.getFullYear()}`, amount: settle });
-    leftover -= settle;
-  }
-
-  let furthestDate = null;
-  let partialAmount = 0;
-  let fullMonths = 0;
-
+  const cycle = tenant.rent_due_date ? String(tenant.rent_due_date).slice(0, 7) : new Date().toISOString().slice(0, 7);
+  let base = nextAdvanceStart(tenant, cycle);
   if (selectedMonths && selectedMonths.length) {
-    // Allocate across the user-chosen months (treated as the range from the
-    // earliest to the latest selected month, filling each month up to rent).
-    const prefixes = selectedMonths
-      .map((m) => String(m))
-      .filter((m) => /^\d{4}-\d{2}$/.test(m))
-      .sort();
-    if (prefixes.length) {
-      const [sy, sm] = prefixes[0].split('-').map(Number);
-      const [ey, em] = prefixes[prefixes.length - 1].split('-').map(Number);
-      const cur = new Date(sy, sm - 1, 1);
-      const end = new Date(ey, em - 1, 1);
-      const cursor = new Date(cur);
-
-      while (cursor <= end && leftover > 0) {
-        const d = new Date(cursor.getFullYear(), cursor.getMonth(), 1);
-        const settle = Math.min(rentAmount, leftover);
-        const fullyPaid = settle >= rentAmount;
-        const daysInMonth = new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate();
-        let monthLabel = `${MONTHS[d.getMonth()]} ${d.getFullYear()}`;
-        if (!fullyPaid) {
-          const coveredDays = Math.ceil((settle / rentAmount) * daysInMonth);
-          monthLabel += ` (partial: ${Math.min(coveredDays, daysInMonth)}/${daysInMonth} days)`;
-          partialAmount = settle;
-        } else {
-          fullMonths++;
-        }
-        allocation.push({ month: monthLabel, amount: settle });
-        if (!fullyPaid) {
-          const coveredDays = Math.ceil((settle / rentAmount) * daysInMonth);
-          const partialDate = new Date(d.getFullYear(), d.getMonth(), Math.min(coveredDays, daysInMonth));
-          furthestDate = partialDate.toISOString().slice(0, 10);
-        } else {
-          furthestDate = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-01`;
-        }
-        leftover -= settle;
-        cursor.setMonth(cursor.getMonth() + 1);
-      }
-    }
-  } else {
-    // Automatic allocation: consecutive future months from the current month.
-    const autoFullMonths = Math.floor(leftover / rentAmount);
-    const autoPartial = leftover - autoFullMonths * rentAmount;
-    let baseDate = currentMonthStart;
-
-    for (let i = 0; i < autoFullMonths; i++) {
-      const nextMonth = addMonths(baseDate, 1);
-      const d = new Date(nextMonth + 'T12:00:00');
-      allocation.push({ month: `${MONTHS[d.getMonth()]} ${d.getFullYear()}`, amount: rentAmount });
-      furthestDate = nextMonth;
-      baseDate = nextMonth;
-      fullMonths++;
-    }
-
-    if (autoPartial > 0) {
-      const nextMonth = addMonths(baseDate, 1);
-      const d = new Date(nextMonth + 'T12:00:00');
-      const daysInMonth = new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate();
-      const coveredDays = Math.ceil((autoPartial / rentAmount) * daysInMonth);
-      const partialDate = new Date(d.getFullYear(), d.getMonth(), Math.min(coveredDays, daysInMonth));
-      allocation.push({ month: `${MONTHS[d.getMonth()]} ${d.getFullYear()} (partial: ${coveredDays}/${daysInMonth} days)`, amount: autoPartial });
-      furthestDate = partialDate.toISOString().slice(0, 10);
-      partialAmount = autoPartial;
+    const chosen = selectedMonths.map((m) => String(m)).filter((m) => /^\d{4}-\d{2}$/.test(m)).sort();
+    if (chosen.length) {
+      const chosenStart = `${chosen[0]}-01`;
+      if (chosenStart > base) base = chosenStart;
     }
   }
 
-  // Any money that could not be placed into a month (e.g. selected months were
-  // fully filled) stays as advance balance and is applied at the next rollover.
-  const newAdvanceBalance = Number((partialAmount + Math.max(0, leftover)).toFixed(2));
-  const newRentPaidThisMonth = Math.min(rentAmount, rentPaidThisMonth + excessAmount);
+  const coverage = computeAdvanceCoverage(amount, rentAmount, base);
+  const allocation = [];
+  let cursor = base.slice(0, 7);
+  let left = amount;
+  let fullMonths = 0;
+  let guard = 0;
+  while (left + 0.005 >= rentAmount && guard++ < 240) {
+    const d = new Date(cursor + '-01T12:00:00');
+    allocation.push({ month: `${MONTHS[d.getMonth()]} ${d.getFullYear()}`, amount: roundMoney(rentAmount) });
+    left = roundMoney(left - rentAmount);
+    cursor = nextMonthKey(cursor);
+    fullMonths++;
+  }
+  if (left > 0.005) {
+    const d = new Date(cursor + '-01T12:00:00');
+    const daysInMonth = daysInMonthKey(cursor);
+    const coveredDays = Math.min(daysInMonth, Math.max(2, Math.ceil((left / rentAmount) * daysInMonth)));
+    allocation.push({ month: `${MONTHS[d.getMonth()]} ${d.getFullYear()} (partial: ${coveredDays}/${daysInMonth} days)`, amount: left });
+  }
 
+  const newAdvanceUntil = furthestAdvanceUntil(tenant.advance_rent_until, coverage.until);
+  const newAdvanceBalance = roundMoney(available - amount);
   await updateTenant(tenantCode, {
-    rent_paid_this_month: newRentPaidThisMonth,
-    advance_rent_until: furthestDate,
+    advance_rent_until: newAdvanceUntil,
     advance_rent_balance: newAdvanceBalance,
   });
 
-  return { allocation, advanceRentUntil: furthestDate, partialAmount, totalMonths: fullMonths, excessAmount };
+  return {
+    allocation,
+    advanceRentUntil: newAdvanceUntil,
+    partialAmount: coverage.balance,
+    totalMonths: fullMonths,
+    excessAmount: amount,
+    requestedAmount: requested,
+    availableAdvance: newAdvanceBalance,
+  };
 }
 
 async function allocateCreditBalance(tenantCode, excessAmount) {
@@ -2241,10 +2317,11 @@ async function allocateCreditBalance(tenantCode, excessAmount) {
   if (!tenant) return null;
   const newCredit = Number(tenant.credit_balance || 0) + excessAmount;
 
-  // Undo the auto-applied advance rent that was set during approvePayment.
-  // The overpayment was already added to advance_rent_balance; subtract it back.
+  // Undo only the part of the auto-applied advance that is still unspent.
+  // A full month may already have been consumed into the marker at approval,
+  // so subtracting the original overpayment again would create a false credit.
   const currentAdvance = Number(tenant.advance_rent_balance || 0);
-  const newAdvance = Math.max(0, currentAdvance - excessAmount);
+  const newAdvance = roundMoney(Math.max(0, currentAdvance - Number(excessAmount || 0)));
   const updates = { credit_balance: newCredit };
   if (newAdvance <= 0) {
     updates.advance_rent_balance = 0;
@@ -4967,10 +5044,12 @@ async function getTenantStatement(tenantCode, period) {
   const payChargesByMonth = {};
   const payAllByMonth = {};
   for (const p of payments) {
-    const m = ymOf(p.payment_date);
+    // Billing period is canonical (approval/reconciliation/rollover all use it).
+    // payment_date is only the fallback for legacy rows and internal entries.
+    const m = billingMonthOfPayment(p);
     if (!m) continue;
     payAllByMonth[m] = (payAllByMonth[m] || 0) + p.amount;
-    if (p.payment_type !== 'deposit') payChargesByMonth[m] = (payChargesByMonth[m] || 0) + p.amount;
+    if (p.payment_type !== 'deposit') payChargesByMonth[m] = (payChargesByMonth[m] || 0) + chargePaymentAmount(p);
   }
   const chargesByMonth = {};
   for (const p of pens) {
@@ -5017,12 +5096,15 @@ async function getTenantStatement(tenantCode, period) {
   const totalDue = opening + rentCharged + garbageCharged + chargesPeriod;
   const creditBalance = Number(tenant.credit_balance || 0);
   const advanceRentBalance = Number(tenant.advance_rent_balance || 0);
-  const appliedCredits = creditBalance + advanceRentBalance;
+  // A future/full-month marker means rent was already consumed into coverage;
+  // only the partial remainder in the marker month is a current-period credit.
+  const advanceApplied = advanceAppliedForPeriod(tenant, stmtPeriod);
+  const appliedCredits = creditBalance + advanceApplied;
   const outstandingBalance = Math.max(0, totalDue - paymentsPeriod - appliedCredits);
 
   // History tables — strictly the selected period (all-time records are NOT
   // mixed in; deposits appear in history but never in the monthly total).
-  const periodPayments = payments.filter(p => ymOf(p.payment_date) === stmtPeriod);
+  const periodPayments = payments.filter(p => billingMonthOfPayment(p) === stmtPeriod);
 
   const chargeRows = [];
   for (const p of pens) {
@@ -5133,6 +5215,7 @@ async function getTenantStatement(tenantCode, period) {
       credit_balance: creditBalance,
       advance_rent_until: tenant.advance_rent_until || null,
       advance_rent_balance: advanceRentBalance,
+      advance_applied: advanceApplied,
       applied_credits: appliedCredits,
       payments_all_time: payments.filter((p) => !p.internal_utilization).reduce((s, p) => s + p.amount, 0),
     },
@@ -5168,23 +5251,33 @@ async function getRentInvoiceData(tenantCode, billingPeriod) {
     `SELECT p.*, p.payment_date::text AS payment_date
      FROM payments p
      WHERE p.tenant_code = $1 AND p.status = 'Approved' AND COALESCE(p.payment_type, 'rent') <> 'deposit'
-       AND p.payment_date >= $2 AND p.payment_date <= $3
+       AND (
+         (NULLIF(p.billing_period, '') IS NOT NULL AND p.billing_period = $2)
+         OR (NULLIF(p.billing_period, '') IS NULL AND p.payment_date >= $3 AND p.payment_date <= $4)
+       )
      ORDER BY p.payment_date ASC, p.id ASC`,
-    [tenantCode, fromDate, toDateEnd]
+    [tenantCode, period, fromDate, toDateEnd]
   );
   const payments = paymentsRes.rows.map(r => ({ ...r, amount: Number(r.amount) }));
   // Internal deposit utilizations are shown in history but are NOT cash
   // collections and never feed the statement's "payments received" total.
-  const paymentsReceived = payments.filter((p) => !p.internal_utilization).reduce((s, p) => s + p.amount, 0);
+  const paymentsReceived = payments.reduce((s, p) => s + chargePaymentAmount(p), 0);
 
   const rentAmount = Number(tenant.rent_amount || 0);
-  const garbageShortfall = Math.max(0, Number(tenant.garbage_fee_amount || 0) - Number(tenant.garbage_fee_paid || 0));
+  const garbageFeeAmount = Number(tenant.garbage_fee_amount || 0);
+  // Monthly garbage is billed in full each cycle and then paid by that cycle's
+  // receipt. Using only the SHORTFALL here made the invoice show a false
+  // overpayment whenever the charge had already been settled.
+  const garbageOneTime = String(tenant.garbage_fee_frequency || 'monthly') === 'one_time';
+  const garbageCharge = garbageOneTime
+    ? Math.max(0, garbageFeeAmount - Number(tenant.garbage_fee_paid || 0))
+    : garbageFeeAmount;
   const waterShortfall = Math.max(0, Number(tenant.water_charge_amount || 0) - Number(tenant.water_charge_paid || 0));
 
   const openingBalance = Number(tenant.arrears || 0);
   const charges = {
     rent: rentAmount,
-    garbage: garbageShortfall,
+    garbage: garbageCharge,
     water: waterShortfall,
     penalties: sum(pendingByCat.penalty),
     maintenance: sum(pendingByCat.maintenance),
@@ -5195,7 +5288,11 @@ async function getRentInvoiceData(tenantCode, billingPeriod) {
   const totalDue = openingBalance + charges.subtotal;
   const creditBalance = Number(tenant.credit_balance || 0);
   const advanceRent = Number(tenant.advance_rent_balance || 0);
-  const appliedCredits = creditBalance + advanceRent;
+  // Future advance is NOT a current-month overpayment. Only a full/earlier
+  // coverage marker (already consumed at approval) or the exact partial
+  // remainder in this period reduces the invoice.
+  const advanceApplied = advanceAppliedForPeriod(tenant, period);
+  const appliedCredits = creditBalance + advanceApplied;
   const rawBalance = totalDue - paymentsReceived - appliedCredits;
   const closingBalance = Math.max(0, rawBalance);
   const overpayment = Math.max(0, -rawBalance);
@@ -5225,6 +5322,8 @@ async function getRentInvoiceData(tenantCode, billingPeriod) {
     payments_received: paymentsReceived,
     credit_balance: creditBalance,
     advance_rent: advanceRent,
+    advance_applied: advanceApplied,
+    applied_credits: appliedCredits,
     overpayment,
     closing_balance: closingBalance,
     payments,

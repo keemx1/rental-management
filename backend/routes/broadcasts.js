@@ -8,6 +8,18 @@ router.use(requireAuthActive);
 
 const fmtKes = (n) => Number(n || 0).toLocaleString('en-KE', { maximumFractionDigits: 0 });
 
+// DB DATE columns arrive as Date objects in some call paths and as text in
+// others. Normalise both to YYYY-MM-DD before slicing the month/day markers.
+function dateKey(value) {
+  if (!value) return null;
+  if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value.toISOString().slice(0, 10);
+  const s = String(value);
+  const iso = s.match(/^\d{4}-\d{2}-\d{2}/);
+  if (iso) return iso[0];
+  const d = new Date(s);
+  return Number.isNaN(d.getTime()) ? null : d.toISOString().slice(0, 10);
+}
+
 function applyTemplate(body, tenant, house, fin) {
   return String(body || '')
     .replaceAll('{{client_name}}', tenant.name || 'Client')
@@ -34,12 +46,15 @@ function verifyTenantPayment(tenant) {
   const rentAmount = num(tenant.rent_amount);
   const rentPaidThisMonth = num(tenant.rent_paid_this_month);
   // Billing month = the tenant's current rent cycle (rent_due_date month).
-  const billingMonth = tenant.rent_due_date
-    ? String(tenant.rent_due_date).slice(0, 7)
-    : new Date().toISOString().slice(0, 7);
+  const billingMonth = dateKey(tenant.rent_due_date)?.slice(0, 7)
+    || new Date().toISOString().slice(0, 7);
   // Advance rent covering the billing month pre-pays the rent obligation.
-  const advUntil = tenant.advance_rent_until ? String(tenant.advance_rent_until).slice(0, 7) : null;
-  const advanceCoversRent = !!(advUntil && advUntil >= billingMonth);
+  // Same exact-day convention as reconciliation/rollover: day 01 means the
+  // whole month is covered; a later day means only that part is covered.
+  const advUntil = dateKey(tenant.advance_rent_until);
+  const advPrefix = advUntil ? advUntil.slice(0, 7) : null;
+  const advDay = advUntil ? (Number(advUntil.slice(8, 10)) || 1) : 1;
+  const advanceCoversRent = !!(advPrefix && (billingMonth < advPrefix || (billingMonth === advPrefix && advDay <= 1)));
   const currentRentDue = advanceCoversRent ? 0 : Math.max(0, rentAmount - rentPaidThisMonth);
   const credits = num(tenant.advance_rent_balance) + num(tenant.credit_balance);
   const grossDue = arrears + currentRentDue;

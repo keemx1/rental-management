@@ -728,7 +728,7 @@ function buildRentInvoiceHtml(data, invoiceNo, dateISO) {
     rent_due_date: tenant.rent_due_date ? formatDate(tenant.rent_due_date, { monthFull: true }) : '—',
     total_due: KES(data.total_due).replace('KES ', ''),
     payments_received: KES(data.payments_received).replace('KES ', ''),
-    applied_credits: KES(data.credit_balance + data.advance_rent).replace('KES ', ''),
+    applied_credits: KES(data.applied_credits ?? (Number(data.credit_balance || 0) + Number(data.advance_rent || 0))).replace('KES ', ''),
     overpayment_row: (data.overpayment || 0) > 0
       ? `<tr><td>OVERPAYMENT / CREDIT</td><td style="color: #166534; font-weight: bold;">KES ${KES(data.overpayment).replace('KES ', '')}</td></tr>`
       : '',

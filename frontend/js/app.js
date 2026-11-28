@@ -13,7 +13,7 @@ import { stagePhoto, stagedMediaFor, markMediaSynced } from './offline-media.js'
 import { detectWaterAnomaly } from './water-anomaly.js';
 import { prepareAgreementFiles } from './agreement-scan.js';
 
- const GEHM_VERSION = 'v105';
+ const GEHM_VERSION = 'v106';
 try { console.log(`[GEHM] app ${GEHM_VERSION} loaded`); } catch (_) {}
 try {
   const vEl = document.getElementById('gehm-version');
@@ -3496,10 +3496,30 @@ async function openMessageModal(tenantId) {
       const prevArrears = Number(summary?.arrears ?? t.arrears ?? 0);
       const rentDueFull = Number(summary?.rent_amount ?? t.rent_amount ?? 0);
       const paidReceived = Number(summary?.rent_paid_this_month ?? t.rent_paid_this_month ?? 0);
+
+      // An advance-covered cycle has already prepaid rent: never read it as a
+      // negative "overpayment" in a reminder (A501 class). Day 01 = whole
+      // month covered; a later day = only that part is covered.
+      const billingMonth = String(t.rent_due_date || '').slice(0, 7)
+        || now.toISOString().slice(0, 7);
+      const marker = summary?.advance_rent_until || t.advance_rent_until || '';
+      const advPrefix = marker ? String(marker).slice(0, 7) : '';
+      const advDay = marker ? (Number(String(marker).slice(8, 10)) || 1) : 1;
+      const advanceCoversRent = !!advPrefix
+        && (billingMonth < advPrefix || (billingMonth === advPrefix && advDay <= 1));
+      const effectivePaid = advanceCoversRent ? rentDueFull : paidReceived;
+      const availableCredits = Number(summary?.credit_balance ?? 0)
+        + (advanceCoversRent ? 0 : Number(summary?.advance_rent_balance ?? 0));
+      const creditsApplied = Math.min(
+        Math.max(0, rentDueFull - effectivePaid),
+        Math.max(0, availableCredits)
+      );
+      const rentOutstanding = Math.max(0, rentDueFull - effectivePaid - creditsApplied);
+
       const garbageFee = Number(summary?.garbage_fee_shortfall ?? 0);
       const otherCharges = Number(summary?.penalties_outstanding ?? 0)
         + Number(summary?.water_charge_shortfall ?? 0);
-      const totalOutstanding = prevArrears + rentDueFull - paidReceived + garbageFee + otherCharges;
+      const totalOutstanding = prevArrears + rentOutstanding + garbageFee + otherCharges;
       const vars = {
         client_name: t.name || '',
         tenant_code: t.tenant_code || '',
@@ -3512,7 +3532,7 @@ async function openMessageModal(tenantId) {
         balance_period: balancePeriod,
         previous_arrears: money(prevArrears),
         current_rent_due: money(rentDueFull),
-        payments_received: money(paidReceived),
+        payments_received: money(Math.min(rentDueFull, effectivePaid + creditsApplied)),
         garbage_fee: money(garbageFee),
         other_charges: money(otherCharges),
         total_outstanding_balance: money(totalOutstanding),

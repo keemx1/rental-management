@@ -101,7 +101,10 @@ async function cleanup() {
     check(!!tplRow && tplRow.body.includes('{{garbage_fee}}') && tplRow.body.includes('{{other_charges}}'),
       '7. reminder itemises Garbage Fee (visible for houses that apply) + Other Charges', tplRow && tplRow.body.slice(0, 80));
     const appJs = await (await fetch('http://127.0.0.1:3003/js/app.js')).text();
-    check(appJs.includes('garbage_fee: money(garbageFee)') && appJs.includes('totalOutstanding = prevArrears + rentDueFull - paidReceived + garbageFee + otherCharges'),
+    check(appJs.includes('garbage_fee: money(garbageFee)')
+      && appJs.includes('totalOutstanding = prevArrears + rentOutstanding + garbageFee + otherCharges')
+      && appJs.includes('rentOutstanding = Math.max(0, rentDueFull - effectivePaid - creditsApplied)')
+      && appJs.includes('payments_received: money(Math.min(rentDueFull, effectivePaid + creditsApplied))'),
       '7b. fill computes the total from the SAME components as the displayed lines');
     // profile summary identity: balance == arrears + remaining rent + penalties + garbage + water
     const u2 = (await query(`SELECT id, username, role FROM users WHERE role = 'admin' AND is_active IS DISTINCT FROM false ORDER BY id LIMIT 1`)).rows[0];

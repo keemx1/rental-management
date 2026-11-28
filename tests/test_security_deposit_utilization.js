@@ -365,7 +365,9 @@ async function main() {
       && r2(paymentsAfter.rows[0].s) === r2(paymentsBefore.rows[0].s)
       && journalAfter.rows[0].n === journalBefore.rows[0].n,
       '32. no payments rows, cash totals or journal entries created');
-    const utilRows = (await query(`SELECT * FROM deposit_refund_utilizations ORDER BY id`)).rows;
+    // Scope to THIS test's refund — live utilization records from other
+    // tenancies are genuine history and must never be counted or deleted here.
+    const utilRows = (await query(`SELECT * FROM deposit_refund_utilizations WHERE deposit_refund_id = $1 ORDER BY id`, [refund.id])).rows;
     check(utilRows.length === 3 && utilRows.every((u) => u.settlement_mode === 'security_deposit_utilization'),
       `33. exactly one utilization record per approved allocation (${utilRows.length})`);
 

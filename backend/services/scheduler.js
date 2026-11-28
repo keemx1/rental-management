@@ -14,6 +14,17 @@ let cronTask = null;
 let monthlyReminderTask = null;
 let rolloverTask = null;
 
+// Accept either a Date (raw DB row) or text (getTenant cast) before slicing.
+function dateKey(value) {
+  if (!value) return null;
+  if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value.toISOString().slice(0, 10);
+  const s = String(value);
+  const iso = s.match(/^\d{4}-\d{2}-\d{2}/);
+  if (iso) return iso[0];
+  const d = new Date(s);
+  return Number.isNaN(d.getTime()) ? null : d.toISOString().slice(0, 10);
+}
+
 async function runRolloverJob({ force = false } = {}) {
   const now = new Date();
   const month = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
@@ -70,7 +81,14 @@ async function runMonthlyInitialReminderJob({ nextRetryLabel } = {}) {
     const tenants = allTenants.filter((t) => {
       const paid = Number(t.rent_paid_this_month || 0);
       const due = Number(t.rent_amount || 0);
-      return paid < due;
+      const billingMonth = dateKey(t.rent_due_date)?.slice(0, 7) || month;
+      const marker = dateKey(t.advance_rent_until);
+      const prefix = marker ? marker.slice(0, 7) : null;
+      const day = marker ? (Number(marker.slice(8, 10)) || 1) : 1;
+      const advanceCovered = !!prefix && (billingMonth < prefix || (billingMonth === prefix && day <= 1));
+      const credits = Number(t.advance_rent_balance || 0) + Number(t.credit_balance || 0);
+      const outstanding = Number(t.arrears || 0) + (advanceCovered ? 0 : Math.max(0, due - paid)) - credits;
+      return outstanding > 0;
     });
     let sent = 0;
     for (const t of tenants) {
