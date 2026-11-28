@@ -226,6 +226,10 @@
             <svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M2 10h20"/><path d="M6 15h4"/><path d="M14 15h4"/></svg>
             <span class="sidebar-label">Financial Mgmt</span>
           </a>
+          <a href="#" data-nav="reconciliation-desk" class="sidebar-link hidden" id="nav-reconciliation-desk" title="Reconciliation Desk (Management only)">
+            <svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="M7 15l4-5 3 3 5-7"/><path d="M16 6h3v3"/></svg>
+            <span class="sidebar-label">Reconcile</span>
+          </a>
           <a href="#" data-nav="pending-overpayments" class="sidebar-link" title="Pending Overpayments">
             <svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
             <span class="sidebar-label">Pending Ov.</span>
@@ -243,7 +247,7 @@
               <button type="button" id="logout-btn" class="sidebar-signout">Sign Out</button>
             </div>
           </div>
-          <div class="text-[10px] font-mono text-slate-500 mt-2" id="gehm-version" style="cursor:pointer" title="Open diagnostics">app v106</div>
+          <div class="text-[10px] font-mono text-slate-500 mt-2" id="gehm-version" style="cursor:pointer" title="Open diagnostics">app v108</div>
           <button type="button" id="btn-install-app" class="hidden mt-2 text-[11px] font-semibold text-indigo-300 hover:text-indigo-100">📲 Install App</button>
         </div>
       </div>
@@ -313,6 +317,7 @@
           <a href="#" data-nav="preexit-inspection" class="nav-link block py-3 px-4 rounded">Pre-Exit Inspection</a>
           <a href="#" data-nav="landlords" class="nav-link block py-3 px-4 rounded">Landlords</a>
           <a href="#" data-nav="financial-management" class="nav-link hidden block py-3 px-4 rounded" id="nav-financial-drawer">Financial Mgmt</a>
+          <a href="#" data-nav="reconciliation-desk" class="nav-link hidden block py-3 px-4 rounded" id="nav-reconciliation-desk-drawer">Reconciliation Desk</a>
           <a href="#" data-nav="commissions" class="nav-link block py-3 px-4 rounded">Commissions</a>
         <a href="#" data-nav="archive" class="nav-link block py-3 px-4 rounded">Archive</a>
         <a href="#" data-nav="pending-overpayments" class="nav-link block py-3 px-4 rounded">Pending Overpayments</a>
@@ -4718,6 +4723,76 @@
     </div>
   </section>
 
+  <!-- MANAGEMENT-ONLY RECONCILIATION DESK -->
+  <section data-view="reconciliation-desk" class="hidden space-y-6">
+    <div class="flex items-center justify-between mb-4">
+      <div>
+        <span class="sys-tag">[RECONCILIATION_DESK]</span>
+        <h2 class="section-title mt-1">Reconciliation <span class="accent">Desk</span></h2>
+        <p class="section-desc">Management-only signed corrections. Every change is previewed, attributed and audited. Tenants have no write path here.</p>
+      </div>
+    </div>
+
+    <div class="glass-panel p-4">
+      <h3 class="font-orbitron text-lg text-white mb-3">Find a tenancy</h3>
+      <div class="flex flex-wrap gap-2 items-center">
+        <input id="rd-search" class="cyber-input !py-1 flex-1 min-w-56" placeholder="Unit code or tenant name (min 2 characters)" />
+        <button type="button" id="rd-search-btn" class="qc-btn qc-btn-primary text-xs">Search</button>
+      </div>
+      <div id="rd-results" class="mt-3 grid grid-cols-1 md:grid-cols-3 gap-2"></div>
+    </div>
+
+    <div id="rd-work" class="hidden space-y-6">
+      <div class="glass-panel p-4">
+        <div class="flex flex-wrap items-center justify-between gap-3 mb-3">
+          <h3 class="font-orbitron text-lg text-white">Signed counters <span id="rd-cycle" class="text-xs font-mono text-slate-400"></span></h3>
+          <button type="button" id="rd-refresh" class="qc-btn text-xs">Refresh</button>
+        </div>
+        <div id="rd-tenant" class="text-sm font-mono text-slate-300 mb-3"></div>
+        <div id="rd-counters" class="grid grid-cols-2 md:grid-cols-4 gap-2"></div>
+      </div>
+
+      <div class="glass-panel p-4">
+        <h3 class="font-orbitron text-lg text-white mb-3">Proposed correction</h3>
+        <div class="grid grid-cols-2 md:grid-cols-4 gap-3">
+          <div><label class="form-label">Brought-forward arrears</label><input type="number" min="0" step="0.01" id="rd-arrears" class="cyber-input" /></div>
+          <div><label class="form-label">Rent paid this cycle</label><input type="number" min="0" step="0.01" id="rd-rent-paid" class="cyber-input" /></div>
+          <div><label class="form-label">Advance balance</label><input type="number" min="0" step="0.01" id="rd-advance" class="cyber-input" /></div>
+          <div><label class="form-label">Advance covered to</label><input type="date" id="rd-advance-until" class="cyber-input" /></div>
+          <div><label class="form-label">Credit balance</label><input type="number" min="0" step="0.01" id="rd-credit" class="cyber-input" /></div>
+          <div><label class="form-label">Garbage paid</label><input type="number" min="0" step="0.01" id="rd-garbage-paid" class="cyber-input" /></div>
+          <div><label class="form-label">Water paid</label><input type="number" min="0" step="0.01" id="rd-water-paid" class="cyber-input" /></div>
+          <div><label class="form-label">Status</label><select id="rd-status" class="cyber-input"><option>Active</option><option>Paid</option><option>Partially Paid</option><option>Overdue</option><option>Vacant</option></select></div>
+        </div>
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-3 mt-3">
+          <div><label class="form-label">Reason for correction (required)</label><textarea id="rd-reason" rows="2" class="cyber-input" placeholder="What records support this correction?"></textarea></div>
+          <div><label class="form-label">Verification note (required when flags appear)</label><textarea id="rd-verification" rows="2" class="cyber-input" placeholder="Receipt / bank statement / audit reference checked"></textarea></div>
+        </div>
+        <div class="flex flex-wrap gap-2 mt-3 items-center">
+          <button type="button" id="rd-preview-btn" class="qc-btn text-xs">Preview correction</button>
+          <button type="button" id="rd-apply-btn" class="qc-btn qc-btn-primary text-xs hidden">Apply signed correction</button>
+          <span id="rd-hint" class="text-xs font-mono text-slate-400">Nothing is written until you explicitly apply.</span>
+        </div>
+      </div>
+
+      <div id="rd-preview-box" class="glass-panel p-4 hidden">
+        <h3 class="font-orbitron text-lg text-white mb-3">Preview — no changes written</h3>
+        <div id="rd-diff" class="grid grid-cols-2 md:grid-cols-4 gap-2 text-sm font-mono"></div>
+        <div id="rd-flags" class="text-xs font-mono text-amber-300 mt-3 space-y-1"></div>
+      </div>
+
+      <div class="glass-panel p-4">
+        <h3 class="font-orbitron text-lg text-white mb-3">Correction audit trail</h3>
+        <div class="overflow-x-auto">
+          <table class="cyber-table text-xs">
+            <thead><tr><th>Date</th><th>Actor</th><th>Reason</th><th>Changed counters</th></tr></thead>
+            <tbody id="rd-audit-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </section>
+
   <!-- LANDLORDS & COMMISSIONS LEDGER -->
   <section data-view="landlords" class="hidden space-y-6">
         <div class="flex items-center justify-between mb-6">
@@ -6336,10 +6411,10 @@
     </div>
   </div>
 
-  <script type="module" src="/js/app.js?v=106"></script>
+  <script type="module" src="/js/app.js?v=108"></script>
   <script>
     if ('serviceWorker' in navigator) {
-      navigator.serviceWorker.register('/sw.js?v=105').catch(() => {});
+      navigator.serviceWorker.register('/sw.js?v=108').catch(() => {});
     }
     // Safety: never trap the user behind the splash — if the app module
     // hasn't revealed itself within 25s (hung request, slow device),

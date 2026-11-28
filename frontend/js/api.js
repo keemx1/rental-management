@@ -421,6 +421,21 @@ export const api = {
   finUnitIntegrity() {
     return request('/financial/unit-integrity');
   },
+  reconciliationSearch(q) {
+    return request(`/reconciliation/tenants?q=${encodeURIComponent(q)}`);
+  },
+  reconciliationPreview(code) {
+    return request(`/reconciliation/tenants/${encodeURIComponent(code)}/preview`);
+  },
+  reconciliationPreviewPatch(code, body) {
+    return request(`/reconciliation/tenants/${encodeURIComponent(code)}/preview`, { method: 'POST', body: JSON.stringify(body) });
+  },
+  reconciliationAudit(code) {
+    return request(`/reconciliation/tenants/${encodeURIComponent(code)}/audit`);
+  },
+  reconciliationCorrect(code, body) {
+    return request(`/reconciliation/tenants/${encodeURIComponent(code)}/correct`, { method: 'POST', body: JSON.stringify(body) });
+  },
   getNotifications() {
     return request('/notifications');
   },

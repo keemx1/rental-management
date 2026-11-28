@@ -332,6 +332,14 @@ function buildReceiptHtml(tenant, payment, allocation, creditSummary = null) {
 //                          allocated credits are never double-counted)
 //   remaining available  = tenant.credit_balance (net of allocations)
 //   advance coverage     = advance_rent_balance + until-date, when set
+function advanceCoverageDays(until) {
+  if (!until) return '';
+  const m = String(until).match(/^\d{4}-\d{2}-(\d{2})/);
+  if (!m) return '';
+  const day = Number(m[1]);
+  return day <= 1 ? ' (whole month)' : ` (${day} days)`;
+}
+
 function buildAccumulatedOverpaymentHtml(payment, allocation, creditSummary) {
   try {
     if (!creditSummary || !creditSummary.has_activity) return '';
@@ -344,7 +352,7 @@ function buildAccumulatedOverpaymentHtml(payment, allocation, creditSummary) {
     const allocated = applied;
     const fmt = (v) => KES(v);
     const advanceLine = Number(creditSummary.advance_rent_balance) > 0
-      ? `<tr><td>Advance rent coverage</td><td class="amt">${fmt(creditSummary.advance_rent_balance)}${creditSummary.advance_rent_until ? ` <span class="cov">paid up to ${escDocText(formatDate(creditSummary.advance_rent_until, { monthFull: true }))}</span>` : ''}</td></tr>`
+      ? `<tr><td>Advance rent coverage</td><td class="amt">${fmt(creditSummary.advance_rent_balance)}${creditSummary.advance_rent_until ? ` <span class="cov">paid up to ${escDocText(formatDate(creditSummary.advance_rent_until, { monthFull: true }))}${advanceCoverageDays(creditSummary.advance_rent_until)}</span>` : ''}</td></tr>`
       : '';
     return `
       <div class="op-summary">

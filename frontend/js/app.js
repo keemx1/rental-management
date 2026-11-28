@@ -13,7 +13,7 @@ import { stagePhoto, stagedMediaFor, markMediaSynced } from './offline-media.js'
 import { detectWaterAnomaly } from './water-anomaly.js';
 import { prepareAgreementFiles } from './agreement-scan.js';
 
- const GEHM_VERSION = 'v106';
+ const GEHM_VERSION = 'v108';
 try { console.log(`[GEHM] app ${GEHM_VERSION} loaded`); } catch (_) {}
 try {
   const vEl = document.getElementById('gehm-version');
@@ -606,6 +606,7 @@ function showView(name) {
   if (name === 'preexit-inspection') preexitResetView();
   if (name === 'landlords') loadLandlords();
   if (name === 'financial-management') loadFinancialView();
+  if (name === 'reconciliation-desk') loadReconciliationDesk();
   if (name === 'pending-overpayments') loadPendingOverpayments();
   if (name === 'deposit-refunds') loadDepositRefunds();
   if (name === 'future-tenancies') loadFutureTenancies();
@@ -3508,8 +3509,12 @@ async function openMessageModal(tenantId) {
       const advanceCoversRent = !!advPrefix
         && (billingMonth < advPrefix || (billingMonth === advPrefix && advDay <= 1));
       const effectivePaid = advanceCoversRent ? rentDueFull : paidReceived;
+      // A signed management correction already folds the consumed advance into
+      // rent_paid_this_month; adding the pool again prints a false lower balance
+      // (EX304: 38,400 instead of the invoice's 39,400).
+      const countersAuthoritative = !!summary?.counters_authoritative;
       const availableCredits = Number(summary?.credit_balance ?? 0)
-        + (advanceCoversRent ? 0 : Number(summary?.advance_rent_balance ?? 0));
+        + (advanceCoversRent || countersAuthoritative ? 0 : Number(summary?.advance_rent_balance ?? 0));
       const creditsApplied = Math.min(
         Math.max(0, rentDueFull - effectivePaid),
         Math.max(0, availableCredits)
@@ -5473,6 +5478,130 @@ async function loadUnitIntegrity() {
   }
 }
 
+// ── MANAGEMENT-ONLY RECONCILIATION DESK ──────────────────────────────────────
+// Signed counters only. Every write is previewed and audited server-side;
+// tenants have no path to edit balances.
+let rdTenantCode = null;
+let rdPreview = null;
+
+const rdPatchFromForm = () => ({
+  arrears: Number(document.getElementById('rd-arrears')?.value || 0),
+  rent_paid_this_month: Number(document.getElementById('rd-rent-paid')?.value || 0),
+  advance_rent_balance: Number(document.getElementById('rd-advance')?.value || 0),
+  advance_rent_until: document.getElementById('rd-advance-until')?.value || null,
+  credit_balance: Number(document.getElementById('rd-credit')?.value || 0),
+  garbage_fee_paid: Number(document.getElementById('rd-garbage-paid')?.value || 0),
+  water_charge_paid: Number(document.getElementById('rd-water-paid')?.value || 0),
+  status: document.getElementById('rd-status')?.value || 'Active',
+});
+
+async function loadReconciliationDesk() {
+  if (!isAdmin()) { showToast('Management access required.', 'error'); showView('dashboard'); return; }
+  const s = document.getElementById('rd-search');
+  if (s && !s.dataset.rdBound) {
+    s.dataset.rdBound = '1';
+    document.getElementById('rd-search-btn')?.addEventListener('click', searchReconciliationTenants);
+    s.addEventListener('keydown', (e) => { if (e.key === 'Enter') searchReconciliationTenants(); });
+    document.getElementById('rd-refresh')?.addEventListener('click', () => rdTenantCode && openReconciliationTenant(rdTenantCode));
+    document.getElementById('rd-preview-btn')?.addEventListener('click', previewReconciliationCorrection);
+    document.getElementById('rd-apply-btn')?.addEventListener('click', applyReconciliationCorrection);
+  }
+}
+
+async function searchReconciliationTenants() {
+  const q = document.getElementById('rd-search')?.value.trim() || '';
+  const box = document.getElementById('rd-results');
+  if (!box) return;
+  if (q.length < 2) { box.innerHTML = '<div class="text-xs text-slate-400">Enter at least 2 characters.</div>'; return; }
+  try {
+    const { tenants } = await api.reconciliationSearch(q);
+    box.innerHTML = tenants.length
+      ? tenants.map((t) => `<button type="button" class="qc-btn text-xs text-left" data-code="${escapeHtml(t.tenant_code)}">${escapeHtml(t.tenant_code)} — ${escapeHtml(t.name || '')} · ${escapeHtml(t.property_name || '')} ${escapeHtml(t.unit_label || '')}</button>`).join('')
+      : '<div class="text-xs text-slate-400">No matching tenancy.</div>';
+    box.querySelectorAll('[data-code]').forEach((b) => b.addEventListener('click', () => openReconciliationTenant(b.dataset.code)));
+  } catch (err) { showToast(err.message || 'Search failed', 'error'); }
+}
+
+async function openReconciliationTenant(code) {
+  rdTenantCode = code;
+  rdPreview = null;
+  try {
+    const p = await api.reconciliationPreview(code);
+    document.getElementById('rd-work')?.classList.remove('hidden');
+    document.getElementById('rd-cycle').textContent = p.period || '';
+    document.getElementById('rd-tenant').textContent = `${p.tenant.tenant_code} — ${p.tenant.name || ''} · ${p.tenant.property_name || ''} ${p.tenant.unit_label || ''} · ${p.tenant.status || ''}`;
+    const prev = p.previous || {};
+    const counters = document.getElementById('rd-counters');
+    if (counters) counters.innerHTML = Object.entries(prev).map(([k, v]) =>
+      `<div class="p-2 rounded border border-slate-700"><span class="text-slate-400 text-[10px] uppercase">${escapeHtml(k.replaceAll('_', ' '))}</span><br><b>${escapeHtml(String(v ?? '—'))}</b></div>`).join('');
+    const setVal = (id, v) => { const el = document.getElementById(id); if (el) el.value = v ?? ''; };
+    setVal('rd-arrears', prev.arrears ?? 0);
+    setVal('rd-rent-paid', prev.rent_paid_this_month ?? 0);
+    setVal('rd-advance', prev.advance_rent_balance ?? 0);
+    setVal('rd-advance-until', prev.advance_rent_until || '');
+    setVal('rd-credit', prev.credit_balance ?? 0);
+    setVal('rd-garbage-paid', prev.garbage_fee_paid ?? 0);
+    setVal('rd-water-paid', prev.water_charge_paid ?? 0);
+    setVal('rd-status', p.tenant.status || 'Active');
+    document.getElementById('rd-apply-btn')?.classList.add('hidden');
+    document.getElementById('rd-preview-box')?.classList.add('hidden');
+    renderReconciliationAudit(p.audit_history || []);
+  } catch (err) { showToast(err.message || 'Preview failed', 'error'); }
+}
+
+function renderReconciliationAudit(rows) {
+  const body = document.getElementById('rd-audit-tbody');
+  if (!body) return;
+  body.innerHTML = rows.length ? rows.map((r) => {
+    const d = typeof r.details === 'string' ? JSON.parse(r.details) : (r.details || {});
+    return `<tr><td>${escapeHtml(String(r.created_at || '').slice(0, 10))}</td><td>${escapeHtml(r.actor || '-')}</td><td>${escapeHtml(d.reason || '-')}</td><td>${escapeHtml(Object.keys(d.corrected_value || {}).join(', '))}</td></tr>`;
+  }).join('') : '<tr><td colspan="4" class="text-slate-400">No signed corrections recorded.</td></tr>';
+}
+
+async function previewReconciliationCorrection() {
+  if (!rdTenantCode) return;
+  rdPreview = null;
+  document.getElementById('rd-apply-btn')?.classList.add('hidden');
+  try {
+    const p = await api.reconciliationPreviewPatch(rdTenantCode, {
+      patch: rdPatchFromForm(),
+      reason: document.getElementById('rd-reason')?.value.trim() || null,
+      verification_note: document.getElementById('rd-verification')?.value.trim() || null,
+    });
+    rdPreview = p;
+    document.getElementById('rd-preview-box')?.classList.remove('hidden');
+    const fmt = (n) => Number(n || 0).toLocaleString('en-KE', { maximumFractionDigits: 0 });
+    const diff = document.getElementById('rd-diff');
+    if (diff) diff.innerHTML = `
+      <div class="p-2 rounded border border-slate-700">Closing before: <b>${fmt(p.before?.closing_balance)}</b></div>
+      <div class="p-2 rounded border border-emerald-700">Closing after: <b>${fmt(p.after?.closing_balance)}</b></div>
+      <div class="p-2 rounded border border-slate-700">Outstanding now: <b>${fmt(p.before?.current_outstanding)}</b></div>
+      <div class="p-2 rounded border border-slate-700">Overpayment after: <b>${fmt(p.after?.overpayment)}</b></div>`;
+    const flags = document.getElementById('rd-flags');
+    if (flags) flags.innerHTML = p.flags?.length
+      ? p.flags.map((f) => `<div>⚠ ${escapeHtml(f.message)}</div>`).join('')
+      : '<div class="text-emerald-300">No verification flags — figures agree with cycle receipts.</div>';
+    document.getElementById('rd-hint').textContent = p.requires_verification_note
+      ? 'Verification flags present — add a verification note before applying.'
+      : 'Preview only. Nothing has been written.';
+    document.getElementById('rd-apply-btn')?.classList.remove('hidden');
+  } catch (err) { showToast(err.message || 'Preview failed', 'error'); }
+}
+
+async function applyReconciliationCorrection() {
+  if (!rdTenantCode || !rdPreview) return;
+  const reason = document.getElementById('rd-reason')?.value.trim() || '';
+  const note = document.getElementById('rd-verification')?.value.trim() || '';
+  if (!confirm(`Sign this reconciliation correction for ${rdTenantCode}?\n\nThe amount, reason, verification note, your username and before/after values will be recorded permanently.\n\nNo tenant is notified and no message is sent.`)) return;
+  try {
+    const r = await api.reconciliationCorrect(rdTenantCode, {
+      patch: rdPatchFromForm(), reason, verification_note: note, confirmed: true,
+    });
+    showToast(`Correction recorded. Closing balance ${Number(r.invoice?.closing_balance || 0).toLocaleString('en-KE')}.`, 'success');
+    await openReconciliationTenant(rdTenantCode);
+  } catch (err) { showToast(err.message || 'Correction failed', 'error'); }
+}
+
 // Wiring
 document.getElementById('btn-fin-refresh-ob')?.addEventListener('click', loadObligations);
 document.getElementById('btn-fin-integrity')?.addEventListener('click', loadUnitIntegrity);
@@ -5724,8 +5853,10 @@ async function initSession() {
     if (document.getElementById('nav-role-mobile')) document.getElementById('nav-role-mobile').textContent = (user.role || 'operator').toUpperCase();
     document.getElementById('nav-users-link')?.classList.toggle('hidden', !isAdmin());
     document.getElementById('nav-settings-link')?.classList.toggle('hidden', !isAdmin());
-  document.getElementById('nav-financial')?.classList.toggle('hidden', !isAdmin());
-  document.getElementById('fin-shortcut')?.classList.toggle('hidden', !isAdmin());
+        document.getElementById('nav-financial')?.classList.toggle('hidden', !isAdmin());
+        document.getElementById('fin-shortcut')?.classList.toggle('hidden', !isAdmin());
+        document.getElementById('nav-reconciliation-desk')?.classList.toggle('hidden', !isAdmin());
+        document.getElementById('nav-reconciliation-desk-drawer')?.classList.toggle('hidden', !isAdmin());
     document.getElementById('nav-conflicts-link')?.classList.toggle('hidden', !isAdmin());
     const routed = applyRoute();
     if (!routed) showView('dashboard');
@@ -5750,8 +5881,10 @@ async function initSession() {
         if (document.getElementById('nav-role-mobile')) document.getElementById('nav-role-mobile').textContent = ((user && user.role) || 'operator').toUpperCase();
         document.getElementById('nav-users-link')?.classList.toggle('hidden', !isAdmin());
     document.getElementById('nav-settings-link')?.classList.toggle('hidden', !isAdmin());
-  document.getElementById('nav-financial')?.classList.toggle('hidden', !isAdmin());
-  document.getElementById('fin-shortcut')?.classList.toggle('hidden', !isAdmin());
+        document.getElementById('nav-financial')?.classList.toggle('hidden', !isAdmin());
+        document.getElementById('fin-shortcut')?.classList.toggle('hidden', !isAdmin());
+        document.getElementById('nav-reconciliation-desk')?.classList.toggle('hidden', !isAdmin());
+        document.getElementById('nav-reconciliation-desk-drawer')?.classList.toggle('hidden', !isAdmin());
         document.getElementById('nav-conflicts-link')?.classList.toggle('hidden', !isAdmin());
       } catch (_) {}
       showToast(`Offline mode — session valid for ${offlineSessionDaysLeft()} more day(s). Showing last synced data.`, 'error');
@@ -5783,8 +5916,10 @@ document.getElementById('login-form')?.addEventListener('submit', async (e) => {
     if (document.getElementById('nav-role-mobile')) document.getElementById('nav-role-mobile').textContent = (result.user.role || 'operator').toUpperCase();
     document.getElementById('nav-users-link')?.classList.toggle('hidden', !isAdmin());
     document.getElementById('nav-settings-link')?.classList.toggle('hidden', !isAdmin());
-  document.getElementById('nav-financial')?.classList.toggle('hidden', !isAdmin());
-  document.getElementById('fin-shortcut')?.classList.toggle('hidden', !isAdmin());
+        document.getElementById('nav-financial')?.classList.toggle('hidden', !isAdmin());
+        document.getElementById('fin-shortcut')?.classList.toggle('hidden', !isAdmin());
+        document.getElementById('nav-reconciliation-desk')?.classList.toggle('hidden', !isAdmin());
+        document.getElementById('nav-reconciliation-desk-drawer')?.classList.toggle('hidden', !isAdmin());
     document.getElementById('nav-conflicts-link')?.classList.toggle('hidden', !isAdmin());
     const routed = applyRoute();
     if (!routed) showView('dashboard');

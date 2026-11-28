@@ -1219,11 +1219,59 @@ function chargePaymentAmount(p) {
   if (!bd) return amt;
   const deposit = Math.max(0, Number(bd.depositSettled || 0));
   const agreement = Math.max(0, Number(bd.agreementSettled || 0));
+  // Explicit advance portions are future money, never this cycle's cash.
+  const advance = Math.max(0, Number(bd.advanceSettled || 0));
   // Legacy snapshots without any settlement fields are preserved as-is.
   const hasBreakdown = ['rentSettled', 'depositSettled', 'garbageFeeSettled',
-    'waterSettled', 'arrearsSettled', 'penaltySettled'].some((k) => bd[k] !== undefined && bd[k] !== null);
+    'waterSettled', 'arrearsSettled', 'penaltySettled', 'advanceSettled']
+    .some((k) => bd[k] !== undefined && bd[k] !== null);
   if (!hasBreakdown) return amt;
-  return roundMoney(Math.max(0, amt - deposit - agreement));
+  return roundMoney(Math.max(0, amt - deposit - agreement - advance));
+}
+
+/**
+ * A management reconciliation writes audited tenant counters as the corrected
+ * truth. Once that exists, statement/invoice CASH totals follow those counters
+ * (rent + paid current-cycle utilities) instead of regrouping raw receipts by
+ * a historical billing_period — which would resurrect the old misallocation.
+ */
+async function managementReconciled(tenantCode) {
+  if (!tenantCode) return false;
+  try {
+    const r = await query(
+      `SELECT 1 FROM audit_log
+       WHERE action = 'reconciliation_correction'
+         AND CASE WHEN details ~ '^\\s*[{[]' THEN details::jsonb->>'tenant_code' END = $1
+       LIMIT 1`, [tenantCode]);
+    return r.rows.length > 0;
+  } catch (_) { return false; }
+}
+
+// Signed tenant counters describe the CURRENT rent cycle only. Applying them
+// to a past or future statement would project today's rent_paid/advance onto
+// a month it does not belong to (EX304's December credit is the live example).
+function authoritativeCountersApply(tenant, period) {
+  const cycle = tenant?.rent_due_date ? String(tenant.rent_due_date).slice(0, 7) : null;
+  return !!cycle && String(period || '').slice(0, 7) === cycle;
+}
+
+async function countersAuthoritativeForCycle(tenant, period) {
+  if (!tenant) return false;
+  const code = tenant.tenant_code || tenant.id;
+  return (await managementReconciled(code)) && authoritativeCountersApply(tenant, period);
+}
+
+function authoritativeCycleCash(tenant) {
+  const rent = Number((tenant && tenant.rent_paid_this_month) || 0);
+  const garbageAmount = Number((tenant && tenant.garbage_fee_amount) || 0);
+  const garbagePaid = Number((tenant && tenant.garbage_fee_paid) || 0);
+  const oneTime = String((tenant && tenant.garbage_fee_frequency) || 'monthly') === 'one_time';
+  // A one-time fee is charged as its remaining shortfall; counting the part
+  // already paid again would overstate this cycle's cash.
+  const garbage = oneTime ? 0 : Math.min(garbageAmount, garbagePaid);
+  // Water is charged as its SHORTFALL (flat field or metered invoice); a paid
+  // water amount is not an additional collection in this cycle.
+  return roundMoney(rent + garbage);
 }
 
 // Billing month a payment belongs to: the approval-time billing_period when
@@ -5080,25 +5128,51 @@ async function getTenantStatement(tenantCode, period) {
     }
   }
 
+  const reconciled = await managementReconciled(tenantCode);
+  const pendingInvoices = pens.filter(i => i.status !== 'Paid');
+  const pendingChargesAmount = pendingInvoices.reduce((s, i) => s + Number(i.amount || 0), 0);
+  const waterShortfall = Math.max(0, Number(tenant.water_charge_amount || 0) - Number(tenant.water_charge_paid || 0));
+  const garbageOneTime = String(tenant.garbage_fee_frequency || 'monthly') === 'one_time';
+
   // Opening balance brought forward: cumulative months charged (full rent +
   // full monthly garbage fee + recorded charges) minus charge payments —
   // exactly the dashboard's month ledger, reconstructed from records.
+  // An audited management correction makes the signed tenant counters the
+  // authority instead, so old raw records cannot resurrect a false balance.
   let opening = 0;
-  for (const m of monthsBefore) {
-    opening += rentAmount + garbageFee + (chargesByMonth[m] || 0) - (payChargesByMonth[m] || 0);
+  const useAuthoritative = reconciled && authoritativeCountersApply(tenant, stmtPeriod);
+  if (useAuthoritative) {
+    opening = Number(tenant.arrears || 0);
+  } else {
+    for (const m of monthsBefore) {
+      opening += rentAmount + garbageFee + (chargesByMonth[m] || 0) - (payChargesByMonth[m] || 0);
+    }
   }
 
   const inTenancy = stmtPeriod >= activeFrom;
   const rentCharged = inTenancy ? rentAmount : 0;        // full rent for the month
-  const garbageCharged = inTenancy ? garbageFee : 0;     // full fee applicable to the month
-  const chargesPeriod = chargesByMonth[stmtPeriod] || 0; // recorded during the month
-  const paymentsPeriod = payChargesByMonth[stmtPeriod] || 0; // received this month (billing payments)
+  const garbageCharged = inTenancy
+    ? (garbageOneTime ? Math.max(0, garbageFee - Number(tenant.garbage_fee_paid || 0)) : garbageFee)
+    : 0;
+  const chargesPeriod = useAuthoritative
+    ? roundMoney(waterShortfall + pendingChargesAmount)
+    : (chargesByMonth[stmtPeriod] || 0); // recorded during the month
+  const rawPaymentsPeriod = payChargesByMonth[stmtPeriod] || 0; // received this month (billing payments)
+  // Audited management corrections make the tenant counters authoritative for
+  // the cycle they describe. Raw receipt regrouping still drives ordinary and
+  // non-current periods.
+  const paymentsPeriod = useAuthoritative
+    ? authoritativeCycleCash(tenant)
+    : rawPaymentsPeriod;
   const totalDue = opening + rentCharged + garbageCharged + chargesPeriod;
   const creditBalance = Number(tenant.credit_balance || 0);
   const advanceRentBalance = Number(tenant.advance_rent_balance || 0);
   // A future/full-month marker means rent was already consumed into coverage;
   // only the partial remainder in the marker month is a current-period credit.
-  const advanceApplied = advanceAppliedForPeriod(tenant, stmtPeriod);
+  // A corrected cycle's rent_paid already includes the consumed advance (the
+  // reconciliation engine writes it there). Subtracting the pool again would
+  // double-count EX304/SB1/SS5 credits on statements and PDFs.
+  const advanceApplied = useAuthoritative ? 0 : advanceAppliedForPeriod(tenant, stmtPeriod);
   const appliedCredits = creditBalance + advanceApplied;
   const outstandingBalance = Math.max(0, totalDue - paymentsPeriod - appliedCredits);
 
@@ -5136,8 +5210,7 @@ async function getTenantStatement(tenantCode, period) {
   chargeRows.sort((a, b) => String(a.invoice_date).localeCompare(String(b.invoice_date)));
 
   // Pending breakdown kept for backwards compatibility with existing consumers.
-  const pendingInvoices = pens.filter(i => i.status !== 'Paid');
-  const pendingChargesTotal = pendingInvoices.reduce((s, i) => s + Number(i.amount || 0), 0);
+  const pendingChargesTotal = pendingChargesAmount;
   const pendingPenalties = pendingInvoices.filter(i => (i.category || 'penalty') === 'penalty').reduce((s, i) => s + Number(i.amount || 0), 0);
   const pendingMaintenance = pendingInvoices.filter(i => i.category === 'maintenance').reduce((s, i) => s + Number(i.amount || 0), 0);
   const pendingOther = pendingInvoices.filter(i => i.category === 'other').reduce((s, i) => s + Number(i.amount || 0), 0);
@@ -5150,7 +5223,6 @@ async function getTenantStatement(tenantCode, period) {
   const depositPaid = Number(tenant.deposit_paid || 0);
   const waterChargeAmount = Number(tenant.water_charge_amount || 0);
   const waterChargePaid = Number(tenant.water_charge_paid || 0);
-  const waterShortfall = Math.max(0, waterChargeAmount - waterChargePaid);
 
   return {
     tenant: {
@@ -5261,7 +5333,12 @@ async function getRentInvoiceData(tenantCode, billingPeriod) {
   const payments = paymentsRes.rows.map(r => ({ ...r, amount: Number(r.amount) }));
   // Internal deposit utilizations are shown in history but are NOT cash
   // collections and never feed the statement's "payments received" total.
-  const paymentsReceived = payments.reduce((s, p) => s + chargePaymentAmount(p), 0);
+  const rawPaymentsReceived = payments.reduce((s, p) => s + chargePaymentAmount(p), 0);
+  const reconciled = await managementReconciled(tenantCode);
+  const useAuthoritative = reconciled && authoritativeCountersApply(tenant, period);
+  const paymentsReceived = useAuthoritative
+    ? authoritativeCycleCash(tenant)
+    : rawPaymentsReceived;
 
   const rentAmount = Number(tenant.rent_amount || 0);
   const garbageFeeAmount = Number(tenant.garbage_fee_amount || 0);
@@ -5291,7 +5368,9 @@ async function getRentInvoiceData(tenantCode, billingPeriod) {
   // Future advance is NOT a current-month overpayment. Only a full/earlier
   // coverage marker (already consumed at approval) or the exact partial
   // remainder in this period reduces the invoice.
-  const advanceApplied = advanceAppliedForPeriod(tenant, period);
+  // Corrected counters already carry the consumed advance in rent_paid; the
+  // pool must not be deducted a second time on the invoice/PDF.
+  const advanceApplied = useAuthoritative ? 0 : advanceAppliedForPeriod(tenant, period);
   const appliedCredits = creditBalance + advanceApplied;
   const rawBalance = totalDue - paymentsReceived - appliedCredits;
   const closingBalance = Math.max(0, rawBalance);
@@ -10994,6 +11073,8 @@ module.exports = {
   generateCommissionInvoiceNumber,
   globalSearch,
   getOverpaymentConsolidation,
+  isManagementReconciled: managementReconciled,
+  countersAuthoritativeForCycle,
   createWaterInvoice,
   getWaterInvoice,
   listWaterInvoices,

@@ -144,6 +144,121 @@ async function approve(code, ref, amount) {
   check(Number(octInv.payments_received) === 10200 && Number(octInv.overpayment) === 0,
     `7c. rent invoice agrees with the statement (got ${octInv.payments_received}/${octInv.overpayment})`, octInv);
 
+  // ── 8. Audited management corrections are authoritative on every surface ────
+  await makeTenant('ZZRE-06', 10000);
+  await query(`UPDATE tenants SET arrears = 500, rent_paid_this_month = 6000,
+    garbage_fee_amount = 200, garbage_fee_paid = 200,
+    water_charge_amount = 180, water_charge_paid = 180
+    WHERE tenant_code = $1`, ['ZZRE-06']);
+  await query(`INSERT INTO audit_log (actor, action, entity_type, entity_id, details)
+    VALUES ('test', 'reconciliation_correction', 'tenant', 'ZZRE-06',
+      jsonb_build_object('tenant_code', 'ZZRE-06', 'reason', 'unit test'))`);
+  const inv06 = await store.getRentInvoiceData('ZZRE-06', '2026-10');
+  check(Number(inv06.opening_balance) === 500 && Number(inv06.payments_received) === 6200
+      && Number(inv06.closing_balance) === 4500,
+    `8. corrected invoice follows signed counters (got ${inv06.opening_balance}/${inv06.payments_received}/${inv06.closing_balance})`, inv06);
+  const stmt06 = await store.getTenantStatement('ZZRE-06', '2026-10');
+  check(Number(stmt06.summary.opening_balance) === 500 && Number(stmt06.summary.total_payments) === 6200
+      && Number(stmt06.summary.outstanding_balance) === 4500,
+    `8b. corrected statement agrees with the invoice (got ${stmt06.summary.opening_balance}/${stmt06.summary.total_payments}/${stmt06.summary.outstanding_balance})`, stmt06.summary);
+
+  // ── 9. EX403 class after correction: re-tagged receipt is visible once ────
+  await makeTenant('ZZRE-07', 38000);
+  await query(`UPDATE tenants SET garbage_fee_amount = 200 WHERE tenant_code = $1`, ['ZZRE-07']);
+  await approve('ZZRE-07', 'ZZREOCT07', 38200);
+  const over07 = await approve('ZZRE-07', 'ZZRECORR07', 38200);
+  check(Number(over07.allocation.overpayment) === 38200,
+    `9. second full receipt is a genuine overpayment before correction (got ${over07.allocation.overpayment})`, over07.allocation);
+  await query(`UPDATE payments SET billing_period = '2026-11', allocation_breakdown = $2
+    WHERE id = $1`, [over07.payment.id, JSON.stringify({
+      rentSettled: 38000, garbageFeeSettled: 200, overpayment: 0,
+      originalOverpayment: 38200, reconciledToPeriod: '2026-11',
+    })]);
+  await query(`UPDATE tenants SET rent_due_date = '2026-11-05', rent_paid_this_month = 38000,
+    garbage_fee_paid = 200, advance_rent_balance = 0, advance_rent_until = NULL, status = 'Paid'
+    WHERE tenant_code = $1`, ['ZZRE-07']);
+  await query(`INSERT INTO audit_log (actor, action, entity_type, entity_id, details)
+    VALUES ('test', 'reconciliation_correction', 'tenant', 'ZZRE-07',
+      jsonb_build_object('tenant_code', 'ZZRE-07', 'reason', 'unit test'))`);
+  await query(`INSERT INTO audit_log (actor, action, entity_type, entity_id, details)
+    VALUES ('test', 'overpayment_resolved', 'tenant', 'ZZRE-07',
+      jsonb_build_object('payment_id', $1::text, 'choice', 'advance_rent',
+        'overpayment', 38200, 'months', jsonb_build_array('2026-11')))`,
+    [over07.payment.id]);
+  const inv07 = await store.getRentInvoiceData('ZZRE-07', '2026-11');
+  const stmt07 = await store.getTenantStatement('ZZRE-07', '2026-11');
+  const cons07 = await store.getOverpaymentConsolidation('ZZRE-07');
+  check(Number(inv07.closing_balance) === 0 && Number(inv07.overpayment) === 0
+      && inv07.payments.length === 1 && Number(stmt07.summary.outstanding_balance) === 0
+      && Number(cons07.available_overpaid) === 0,
+    `9b. corrected October credit settles November once on every surface (got inv ${inv07.closing_balance}/${inv07.overpayment}, stmt ${stmt07.summary.outstanding_balance}, payments ${inv07.payments.length}, available ${cons07.available_overpaid})`,
+    { inv: inv07, stmt: stmt07.summary, cons: cons07 });
+
+  // ── 10. A501 class: signed 35,200 rent obligation yields 3,800 ────────────
+  await makeTenant('ZZRE-08', 35200);
+  await query(`UPDATE tenants SET rent_paid_this_month = 31400, garbage_fee_amount = 200,
+    garbage_fee_paid = 200 WHERE tenant_code = $1`, ['ZZRE-08']);
+  await query(`INSERT INTO audit_log (actor, action, entity_type, entity_id, details)
+    VALUES ('test', 'reconciliation_correction', 'tenant', 'ZZRE-08',
+      jsonb_build_object('tenant_code', 'ZZRE-08', 'reason', 'unit test'))`);
+  const inv08 = await store.getRentInvoiceData('ZZRE-08', '2026-10');
+  const stmt08 = await store.getTenantStatement('ZZRE-08', '2026-10');
+  check(Number(inv08.closing_balance) === 3800 && Number(stmt08.summary.outstanding_balance) === 3800,
+    `10. corrected A501-class balance is 3,800 (got ${inv08.closing_balance}/${stmt08.summary.outstanding_balance})`,
+    { inv: inv08, stmt: stmt08.summary });
+
+  // ── 11. SA5 class: 2,200 deposit shortfall is a carried receivable ────────
+  await makeTenant('ZZRE-09', 12000);
+  await query(`UPDATE tenants SET rent_paid_this_month = 11900, garbage_fee_amount = 200,
+    garbage_fee_paid = 200, deposit_paid = 9800, arrears = 2200, arrears_manually_set = true
+    WHERE tenant_code = $1`, ['ZZRE-09']);
+  await query(`INSERT INTO audit_log (actor, action, entity_type, entity_id, details)
+    VALUES ('test', 'reconciliation_correction', 'tenant', 'ZZRE-09',
+      jsonb_build_object('tenant_code', 'ZZRE-09', 'reason', 'unit test'))`);
+  const inv09 = await store.getRentInvoiceData('ZZRE-09', '2026-10');
+  const stmt09 = await store.getTenantStatement('ZZRE-09', '2026-10');
+  check(Number(inv09.closing_balance) === 2300 && Number(stmt09.summary.outstanding_balance) === 2300,
+    `11. corrected SA5-class balance is 2,300 (got ${inv09.closing_balance}/${stmt09.summary.outstanding_balance})`,
+    { inv: inv09, stmt: stmt09.summary });
+
+  // ── 12. A corrected cycle never subtracts consumed advance twice ──────────
+  await makeTenant('ZZRE-10', 10000);
+  await query(`UPDATE tenants SET rent_paid_this_month = 1000, garbage_fee_amount = 200,
+    garbage_fee_paid = 200, advance_rent_balance = 1000, advance_rent_until = '2026-10-05'
+    WHERE tenant_code = $1`, ['ZZRE-10']);
+  await query(`INSERT INTO audit_log (actor, action, entity_type, entity_id, details)
+    VALUES ('test', 'reconciliation_correction', 'tenant', 'ZZRE-10',
+      jsonb_build_object('tenant_code', 'ZZRE-10', 'reason', 'unit test'))`);
+  const inv10 = await store.getRentInvoiceData('ZZRE-10', '2026-10');
+  const stmt10 = await store.getTenantStatement('ZZRE-10', '2026-10');
+  check(Number(inv10.advance_applied) === 0 && Number(inv10.closing_balance) === 9000
+      && Number(stmt10.summary.outstanding_balance) === 9000,
+    `12. consumed advance is not deducted twice (got adv ${inv10.advance_applied}, close ${inv10.closing_balance}/${stmt10.summary.outstanding_balance})`,
+    { inv: inv10, stmt: stmt10.summary });
+
+  // ── 13. EX304 class: exact December marker, authoritative only in December ─
+  await makeTenant('ZZRE-11', 40000);
+  await query(`UPDATE tenants SET rent_due_date = '2026-12-05', rent_paid_this_month = 800,
+    garbage_fee_amount = 200, garbage_fee_paid = 200, advance_rent_balance = 800,
+    advance_rent_until = '2026-12-02' WHERE tenant_code = $1`, ['ZZRE-11']);
+  await query(`INSERT INTO audit_log (actor, action, entity_type, entity_id, details)
+    VALUES ('test', 'reconciliation_correction', 'tenant', 'ZZRE-11',
+      jsonb_build_object('tenant_code', 'ZZRE-11', 'reason', 'unit test'))`);
+  const inv11 = await store.getRentInvoiceData('ZZRE-11', '2026-12');
+  const stmt11 = await store.getTenantStatement('ZZRE-11', '2026-12');
+  check(Number(inv11.closing_balance) === 39200 && Number(stmt11.summary.outstanding_balance) === 39200,
+    `13. December credit is applied once, not projected onto other cycles (got ${inv11.closing_balance}/${stmt11.summary.outstanding_balance})`,
+    { inv: inv11, stmt: stmt11.summary });
+
+  // ── 14. Cream reference: 1,000 at 7,000 covers exact December days ────────
+  await makeTenant('ZZRE-12', 7000);
+  await query(`UPDATE tenants SET rent_due_date = '2026-11-05' WHERE tenant_code = $1`, ['ZZRE-12']);
+  await approve('ZZRE-12', 'ZZRECREAM12', 8000);
+  t = (await query(`SELECT advance_rent_until::text AS advance_rent_until, advance_rent_balance
+    FROM tenants WHERE tenant_code = $1`, ['ZZRE-12'])).rows[0];
+  check(t.advance_rent_until === '2026-12-05' && Number(t.advance_rent_balance) === 1000,
+    `14. 1,000 exact December coverage is 5 days, not a rounded month (got ${t.advance_rent_until}/${t.advance_rent_balance})`, t);
+
   await cleanup();
   console.log(`\n===============================\nRESULT: ${pass} passed, ${fail} failed`);
   if (failures.length) console.log('FAILURES:\n - ' + failures.join('\n - '));

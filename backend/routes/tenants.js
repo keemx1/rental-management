@@ -627,6 +627,9 @@ router.get('/:id/profile', async (req, res) => {
     // permanently linked to the TENANT across exit cancellations, deposit
     // restorations and unit transfers (never regenerated).
     const depositPayment = await store.getDepositPaymentFor(tenant.tenant_code).catch(() => null);
+    // Reminders must not subtract a future advance a second time when a signed
+    // management correction already put it into rent_paid_this_month.
+    const countersAuthoritative = await store.countersAuthoritativeForCycle(tenant, tenant.rent_due_date);
 
     res.json({
       tenant,
@@ -670,6 +673,8 @@ router.get('/:id/profile', async (req, res) => {
         credit_balance: Number(tenant.credit_balance || 0),
         advance_rent_until: tenant.advance_rent_until || null,
         advance_rent_balance: Number(tenant.advance_rent_balance || 0),
+        counters_authoritative: countersAuthoritative,
+        advance_in_counters: countersAuthoritative ? Number(tenant.advance_rent_balance || 0) : 0,
       },
       maintenanceCharges,
       overpayment_consolidation: await store.getOverpaymentConsolidation(tenant.tenant_code).catch(() => null),
