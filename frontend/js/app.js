@@ -13,7 +13,7 @@ import { stagePhoto, stagedMediaFor, markMediaSynced } from './offline-media.js'
 import { detectWaterAnomaly } from './water-anomaly.js';
 import { prepareAgreementFiles } from './agreement-scan.js';
 
- const GEHM_VERSION = 'v109';
+ const GEHM_VERSION = 'v110';
 try { console.log(`[GEHM] app ${GEHM_VERSION} loaded`); } catch (_) {}
 try {
   const vEl = document.getElementById('gehm-version');
@@ -663,12 +663,25 @@ function applyRoute() {
 
 // Overpayment transparency (tenant dashboard): consolidated view of the
 // ORIGINAL receipts (never merged) + their allocations + remaining credit.
-function renderTenantCreditPanel(oc) {
+function renderTenantCreditPanel(oc, s = {}) {
   const panel = document.getElementById('td-credit-panel');
   if (!panel) return;
   if (!oc || !oc.has_activity) { panel.classList.add('hidden'); return; }
   panel.classList.remove('hidden');
   const fmt = (v) => `KES ${Number(v || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  const longDate = (iso) => {
+    if (!iso) return '—';
+    const d = new Date(`${String(iso).slice(0, 10)}T12:00:00`);
+    return Number.isNaN(d.getTime()) ? String(iso).slice(0, 10)
+      : d.toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' });
+  };
+  const paidUpLine = document.getElementById('td-credit-paid-up-to');
+  if (paidUpLine) {
+    const paidUp = s.rent_paid_up_to || oc.rent_paid_up_to || null;
+    paidUpLine.textContent = paidUp
+      ? `Rent Paid Up To: ${longDate(paidUp)}`
+      : 'Rent Paid Up To: —';
+  }
   const tbody = document.getElementById('td-credit-receipts-tbody');
   if (tbody) {
     tbody.innerHTML = (oc.receipts || []).map((r) => `
@@ -690,7 +703,10 @@ function renderTenantCreditPanel(oc) {
       parts.push(`<div>Allocated to ${escapeHtml(a.target)}${a.reason ? ` — ${escapeHtml(a.reason)}` : ''}: <span class="text-cyan-300">${fmt(a.amount)}</span>${a.applied_at ? ` <span class="text-slate-600">${escapeHtml(a.applied_at)}</span>` : ''}</div>`);
     });
     if (Number(oc.total_allocated) > 0) parts.push(`<div class="text-slate-300">Total allocated: <span class="text-cyan-300 font-bold">${fmt(oc.total_allocated)}</span></div>`);
-    if (Number(oc.advance_rent_balance) > 0) parts.push(`<div>Advance rent: <span class="text-emerald-300">${fmt(oc.advance_rent_balance)}</span>${oc.advance_rent_until ? ` <span class="text-slate-500">(paid up to ${escapeHtml(String(oc.advance_rent_until).slice(0, 10))})</span>` : ''}</div>`);
+    if (Number(oc.advance_rent_balance) > 0) {
+      const advancePaidUp = s.rent_paid_up_to || oc.rent_paid_up_to || null;
+      parts.push(`<div>Advance rent: <span class="text-emerald-300">${fmt(oc.advance_rent_balance)}</span>${advancePaidUp ? ` <span class="text-slate-500">(Rent Paid Up To ${escapeHtml(longDate(advancePaidUp))})</span>` : (oc.advance_rent_until ? ` <span class="text-slate-500">(marker ${escapeHtml(String(oc.advance_rent_until).slice(0, 10))})</span>` : '')}</div>`);
+    }
     allocs.innerHTML = parts.join('') || '<div class="text-slate-500">No allocations recorded yet.</div>';
   }
 }
@@ -769,8 +785,8 @@ async function loadTenantDashboard(code) {
 
   try {
     const { tenant, house, payments, totalPaid, pendingAmount, summary, maintenanceCharges, overpayment_consolidation: oc } = await api.tenantProfile(code);
-    renderTenantCreditPanel(oc);
     const s = summary || {};
+    renderTenantCreditPanel(oc, s);
 
     // Header
     setText('td-title', `${tenant.name || tenant.tenant_code}`);
@@ -784,13 +800,23 @@ async function loadTenantDashboard(code) {
     setText('td-info-guardian', guardianDisplay(tenant));
     setText('td-info-rent', `KES ${Number(tenant.rent_amount || 0).toLocaleString()}`);
 
-    // Format next rent due date dynamically — always 5th of next month
+    // Rent Paid Up To / Next Rent Due come from the one authoritative helper;
+    // never add 30 days or assume the 5th of the following calendar month.
+    const formatLongDate = (iso) => {
+      if (!iso) return '—';
+      const d = new Date(`${String(iso).slice(0, 10)}T12:00:00`);
+      return Number.isNaN(d.getTime()) ? String(iso).slice(0, 10)
+        : d.toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' });
+    };
     const monthNames = ['January','February','March','April','May','June','July','August','September','October','November','December'];
     const now = new Date();
-    const nextMonth = new Date(now.getFullYear(), now.getMonth() + 1, 5);
-    const day = nextMonth.getDate();
+    const fallbackDue = new Date(now.getFullYear(), now.getMonth() + 1, 5);
+    const day = fallbackDue.getDate();
     const suffix = day === 1 || day === 21 || day === 31 ? 'st' : day === 2 || day === 22 ? 'nd' : day === 3 || day === 23 ? 'rd' : 'th';
-    setText('td-info-due', `${day}${suffix} ${monthNames[nextMonth.getMonth()]} ${nextMonth.getFullYear()}`);
+    setText('td-info-paid-up-to', s.rent_paid_up_to ? formatLongDate(s.rent_paid_up_to) : '—');
+    setText('td-info-due', s.next_rent_due_from_paid_up_to
+      ? formatLongDate(s.next_rent_due_from_paid_up_to)
+      : `${day}${suffix} ${monthNames[fallbackDue.getMonth()]} ${fallbackDue.getFullYear()}`);
     setText('td-info-movein', tenant.move_in_date || '—');
     setText('td-info-water', tenant.water_charge_amount ? `KES ${Number(tenant.water_charge_amount).toLocaleString()}` : '—');
     setText('td-info-water-paid', waterPaidDisplay(tenant));
@@ -968,7 +994,8 @@ async function loadTenantDashboard(code) {
       if (creditBalance > 0 || advanceRentBalance > 0) {
         creditRow.style.display = '';
         setText('td-credit-label', `KES ${Number(creditBalance).toLocaleString()}`);
-        setText('td-advance-label', `KES ${Number(advanceRentBalance).toLocaleString()} ${advanceRentUntil ? `(until ${advanceRentUntil})` : ''}`);
+        const authoritativePaidUp = s.rent_paid_up_to || oc?.rent_paid_up_to || null;
+        setText('td-advance-label', `KES ${Number(advanceRentBalance).toLocaleString()} ${authoritativePaidUp ? `(Rent Paid Up To ${formatLongDate(authoritativePaidUp)})` : (advanceRentUntil ? `(marker ${advanceRentUntil})` : '')}`);
         const applyBtn = document.getElementById('td-apply-credit-btn');
         if (applyBtn) {
           applyBtn.style.display = creditBalance > 0 ? '' : 'none';

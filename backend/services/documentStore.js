@@ -188,6 +188,7 @@ function formatBillingPeriod(bp) {
 }
 
 const KES = (v) => 'KES ' + Number(v || 0).toLocaleString('en-KE', { maximumFractionDigits: 2 });
+const kesNumber = (v) => Number(v || 0).toLocaleString('en-KE', { maximumFractionDigits: 2 });
 
 function buildAllocationHtml(allocation) {
   if (!allocation) {
@@ -323,6 +324,87 @@ function buildReceiptHtml(tenant, payment, allocation, creditSummary = null) {
   });
 }
 
+// ── Dedicated OVERPAYMENT RECEIPT ────────────────────────────────────────────
+// Normal rent receipts keep the existing template and wording untouched. This
+// separate template is selected ONLY when a genuine receipt was wholly an
+// overpayment on an already-settled cycle.
+function isOverpaymentReceipt(payment, allocation) {
+  if (!payment || (payment.payment_type && payment.payment_type !== 'rent')) return false;
+  // A resolved receipt zeroes the allocation snapshot's open overpayment, but
+  // the genuine transaction's overpayment_amount is preserved as history.
+  const overpayment = Math.max(
+    Number(allocation?.overpayment || 0),
+    Number(allocation?.originalOverpayment || 0),
+    Number(payment.overpayment_amount || 0)
+  );
+  if (!(overpayment > 0)) return false;
+  const rentAmount = Number(allocation?.rentAmount || 0);
+  const rentPaidBefore = Number(allocation?.rentPaidBefore || 0);
+  const rentSettled = Number(allocation?.rentSettled || 0);
+  const otherSettled = ['garbageFeeSettled', 'waterSettled', 'otherSettled',
+    'arrearsSettled', 'penaltySettled', 'maintenanceSettled',
+    'depositSettled', 'agreementSettled']
+    .reduce((sum, key) => sum + Math.max(0, Number(allocation?.[key] || 0)), 0);
+  // Wholly overpaid means THIS receipt settled no part of the cycle — neither
+  // rent nor a configured charge. Mixed payments keep the NORMAL receipt even
+  // when they also carried an overpayment.
+  if (otherSettled > 0.005 || rentSettled > 0.005) return false;
+  return rentAmount <= 0 || rentPaidBefore + 0.005 >= rentAmount;
+}
+
+function displayPaymentDate(payment) {
+  const raw = payment?.payment_datetime || payment?.payment_date;
+  if (!raw) return '';
+  if (String(raw).includes('T')) {
+    const d = new Date(raw);
+    if (!Number.isNaN(d.getTime())) {
+      return d.toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' });
+    }
+  }
+  return formatDate(raw, { monthFull: true });
+}
+
+async function buildOverpaymentReceiptHtml(tenant, payment, allocation, creditSummary) {
+  const paidUpTo = await store.getRentPaidUpTo(tenant?.tenant_code || tenant?.id).catch(() => null);
+  const period = String(payment?.billing_period || (payment?.payment_date || '')).slice(0, 7);
+  const [year, monthNumber] = period.split('-');
+  const months = ['January', 'February', 'March', 'April', 'May', 'June', 'July',
+    'August', 'September', 'October', 'November', 'December'];
+  const currentOverpayment = Math.max(
+    Number(allocation?.overpayment || 0),
+    Number(payment?.overpayment_amount || 0)
+  );
+  const totalOverpaid = Number(creditSummary?.total_overpaid ?? currentOverpayment);
+  const previousOverpayment = Math.max(0, Math.round((totalOverpaid - currentOverpayment) * 100) / 100);
+  const creditBalance = Math.max(0, Number(tenant?.credit_balance || 0));
+  const availableOverpayment = Math.max(0, Number(creditSummary?.available_overpaid ?? creditBalance));
+  const paidUpToDate = paidUpTo?.paid_up_to
+    ? formatDate(paidUpTo.paid_up_to, { monthFull: true })
+    : (paidUpTo?.paid_up_to_month ? formatBillingPeriod(paidUpTo.paid_up_to_month) : '—');
+  const nextDueDate = paidUpTo?.next_rent_due
+    ? formatDate(paidUpTo.next_rent_due, { monthFull: true })
+    : nextRentDue(tenant, allocation);
+
+  return renderTemplate('overpayment_receipt.html', {
+    date: displayPaymentDate(payment),
+    receipt_no: payment?.receipt_number || '',
+    tenant_name: tenant?.name || '',
+    amount_received: kesNumber(payment?.amount),
+    billing_month: months[Number(monthNumber) - 1] || '',
+    billing_year: year || '',
+    transaction_reference: payment?.mpesa_reference || '—',
+    advance_paid_up_to_date: paidUpToDate,
+    next_rent_due_date: nextDueDate,
+    payment_date: displayPaymentDate(payment),
+    property_name: tenant?.linked_house_name || tenant?.property_name || '',
+    tenant_code: tenant?.unit_label || tenant?.tenant_code || '',
+    previous_overpayment: kesNumber(previousOverpayment),
+    advance_rent_allocated: kesNumber(currentOverpayment),
+    available_overpayment: kesNumber(availableOverpayment),
+    credit_balance: kesNumber(creditBalance),
+  });
+}
+
 // ACCUMULATED OVERPAYMENT SUMMARY (PDF receipt) — display only, straight
 // from the tenant's actual receipts + allocations:
 //   current overpayment  = this payment's own overpayment (its receipt)
@@ -386,21 +468,41 @@ async function generateAndStoreReceipt(tenant, payment, allocation, creditSummar
       : await store.getOverpaymentConsolidation(
         tenant?.tenant_code || tenant?.id
       ).catch(() => null);
-    const html = buildReceiptHtml(tenant, payment, allocation, creditSummary);
-    const filename = receiptDocumentName({
+    const overpaymentReceipt = isOverpaymentReceipt(payment, allocation);
+    const html = overpaymentReceipt
+      ? await buildOverpaymentReceiptHtml(tenant, payment, allocation, creditSummary)
+      : buildReceiptHtml(tenant, payment, allocation, creditSummary);
+    // Regeneration keeps the ORIGINAL filename too — receipt identity is never
+    // rewritten by a later template/document improvement.
+    const existing = await store.findReceiptDocument(payment?.id);
+    const filename = existing?.filename || receiptDocumentName({
       receiptNo: payment?.receipt_number,
       tenantName: tenant?.name,
       unitCode: tenant?.unit_label || tenant?.tenant_code,
     });
     ensureDir();
     const pdfPath = await generatePdfToFile(html, DOCUMENTS_DIR, filename);
+    const title = overpaymentReceipt
+      ? `Overpayment Receipt ${payment?.receipt_number || ''}`.trim()
+      : payment?.payment_type === 'security_deposit_utilization'
+        ? `Payment Receipt — SECURITY DEPOSIT UTILIZATION ${payment?.receipt_number || ''}`.trim()
+        : `Payment Receipt ${payment?.receipt_number || ''}`.trim();
+
+    // Regeneration is idempotent: refresh the linked PDF in place instead of
+    // creating a second document row for the same genuine payment/receipt.
+    if (existing) {
+      return await store.updateReceiptDocument(existing.id, {
+        file_path: pdfPath,
+        filename,
+        amount: payment?.amount,
+        title,
+      });
+    }
 
     return await store.createDocument({
       doc_type: 'receipt',
       doc_number: payment?.receipt_number,
-      title: payment?.payment_type === 'security_deposit_utilization'
-        ? `Payment Receipt — SECURITY DEPOSIT UTILIZATION ${payment?.receipt_number || ''}`.trim()
-        : `Payment Receipt ${payment?.receipt_number || ''}`.trim(),
+      title,
       filename,
       file_path: pdfPath,
       tenant_code: tenant?.tenant_code || tenant?.id,
@@ -463,29 +565,36 @@ async function generateResolutionReceipt(tenant, payment, resolution) {
     const creditSummary = await store.getOverpaymentConsolidation(
       tenant?.tenant_code || tenant?.id
     ).catch(() => null);
-    const html = buildReceiptHtml(tenant, payment, allocation, creditSummary);
-    const filename = receiptDocumentName({
+    const overpaymentReceipt = isOverpaymentReceipt(payment, allocation);
+    const html = overpaymentReceipt
+      ? await buildOverpaymentReceiptHtml(tenant, payment, allocation, creditSummary)
+      : buildReceiptHtml(tenant, payment, allocation, creditSummary);
+    const existing = await store.findReceiptDocument(payment.id);
+    const filename = existing?.filename || receiptDocumentName({
       receiptNo: payment?.receipt_number,
       tenantName: tenant?.name,
       unitCode: tenant?.unit_label || tenant?.tenant_code,
     });
+    const title = overpaymentReceipt
+      ? `Overpayment Receipt ${payment?.receipt_number || ''}`.trim()
+      : payment?.payment_type === 'security_deposit_utilization'
+        ? `Payment Receipt — SECURITY DEPOSIT UTILIZATION ${payment?.receipt_number || ''}`.trim()
+        : `Payment Receipt ${payment?.receipt_number || ''}`.trim();
     ensureDir();
     const pdfPath = await generatePdfToFile(html, DOCUMENTS_DIR, filename);
 
-    const existing = await store.findReceiptDocument(payment.id);
     if (existing) {
       return await store.updateReceiptDocument(existing.id, {
         file_path: pdfPath,
         filename,
         amount: payment?.amount,
+        title,
       });
     }
     return await store.createDocument({
       doc_type: 'receipt',
       doc_number: payment?.receipt_number,
-      title: payment?.payment_type === 'security_deposit_utilization'
-        ? `Payment Receipt — SECURITY DEPOSIT UTILIZATION ${payment?.receipt_number || ''}`.trim()
-        : `Payment Receipt ${payment?.receipt_number || ''}`.trim(),
+      title,
       filename,
       file_path: pdfPath,
       tenant_code: tenant?.tenant_code || tenant?.id,
@@ -576,7 +685,11 @@ function buildTenantStatementHtml(statement, statementNo, dateISO) {
 
   const creditParts = [];
   if (s.credit_balance > 0) creditParts.push(`Credit balance: KES ${KES(s.credit_balance)}`);
-  if (s.advance_rent_until) creditParts.push(`Advance rent paid up to ${formatDate(s.advance_rent_until, { monthFull: true })}`);
+  if (s.paid_up_to) {
+    creditParts.push(`Rent Paid Up To: ${formatDate(s.paid_up_to, { monthFull: true })}`);
+  } else if (s.advance_rent_until) {
+    creditParts.push(`Advance rent marker: ${formatDate(s.advance_rent_until, { monthFull: true })}`);
+  }
   const creditLine = creditParts.length ? creditParts.join(' • ') : (s.advance_rent_balance > 0 ? `Advance rent balance: KES ${KES(s.advance_rent_balance)}` : 'No credit or advance rent on account');
 
   // ORIGINAL deposit payment identity (transaction code / receipt) — carried
@@ -605,7 +718,10 @@ function buildTenantStatementHtml(statement, statementNo, dateISO) {
     pending_charges: KES(s.pending_charges),
     total_charges: KES(s.total_charges),
     total_payments: KES(s.total_payments),
-    next_due: tenant.rent_due_date ? formatDate(tenant.rent_due_date, { monthFull: true }) : '—',
+    rent_paid_up_to: s.paid_up_to ? formatDate(s.paid_up_to, { monthFull: true }) : '—',
+    next_due: s.next_rent_due_from_paid_up_to
+      ? formatDate(s.next_rent_due_from_paid_up_to, { monthFull: true })
+      : (tenant.rent_due_date ? formatDate(tenant.rent_due_date, { monthFull: true }) : '—'),
     credit_line: creditLine,
     payments_html: statementPaymentRows(statement.payments, s.period_label),
     invoices_html: statementInvoiceRows(statement.invoices, s.period_label),
@@ -734,6 +850,10 @@ function buildRentInvoiceHtml(data, invoiceNo, dateISO) {
     maintenance_charge: KES(c.maintenance).replace('KES ', ''),
     other_charge: KES(c.other).replace('KES ', ''),
     rent_due_date: tenant.rent_due_date ? formatDate(tenant.rent_due_date, { monthFull: true }) : '—',
+    rent_paid_up_to: data.paid_up_to ? formatDate(data.paid_up_to, { monthFull: true }) : '—',
+    next_rent_due: data.next_rent_due_from_paid_up_to
+      ? formatDate(data.next_rent_due_from_paid_up_to, { monthFull: true })
+      : (tenant.rent_due_date ? formatDate(tenant.rent_due_date, { monthFull: true }) : '—'),
     total_due: KES(data.total_due).replace('KES ', ''),
     payments_received: KES(data.payments_received).replace('KES ', ''),
     applied_credits: KES(data.applied_credits ?? (Number(data.credit_balance || 0) + Number(data.advance_rent || 0))).replace('KES ', ''),
@@ -2777,6 +2897,8 @@ module.exports = {
   escDocText,
   styleDocValue,
   buildReceiptHtml,
+  isOverpaymentReceipt,
+  buildOverpaymentReceiptHtml,
   buildUtilizationSummaryHtml,
   generateAndStoreReceipt,
   generateResolutionReceipt,

@@ -630,6 +630,7 @@ router.get('/:id/profile', async (req, res) => {
     // Reminders must not subtract a future advance a second time when a signed
     // management correction already put it into rent_paid_this_month.
     const countersAuthoritative = await store.countersAuthoritativeForCycle(tenant, tenant.rent_due_date);
+    const paidUpTo = await store.getRentPaidUpTo(tenant.tenant_code).catch(() => null);
 
     res.json({
       tenant,
@@ -673,6 +674,10 @@ router.get('/:id/profile', async (req, res) => {
         credit_balance: Number(tenant.credit_balance || 0),
         advance_rent_until: tenant.advance_rent_until || null,
         advance_rent_balance: Number(tenant.advance_rent_balance || 0),
+        rent_paid_up_to: paidUpTo?.paid_up_to || null,
+        rent_paid_up_to_month: paidUpTo?.paid_up_to_month || null,
+        next_rent_due_from_paid_up_to: paidUpTo?.next_rent_due || null,
+        rent_paid_up_to_details: paidUpTo || null,
         counters_authoritative: countersAuthoritative,
         advance_in_counters: countersAuthoritative ? Number(tenant.advance_rent_balance || 0) : 0,
       },

@@ -321,7 +321,8 @@ async function sendPaymentConfirmation(tenant, payment, allocation) {
   try {
     const store = require('../storage/store');
     const cons = await store.getOverpaymentConsolidation(tenant.tenant_code);
-    body = appendCreditConsolidation(body, cons, payment, allocation);
+    const paidUpTo = await store.getRentPaidUpTo(tenant.tenant_code).catch(() => null);
+    body = appendCreditConsolidation(body, cons, payment, allocation, paidUpTo);
   } catch (_) {}
   return sendReceiptText(tenant, body, 'Payment Confirmation');
 }
@@ -330,7 +331,7 @@ async function sendPaymentConfirmation(tenant, payment, allocation) {
 // Pure presentation: every figure comes from the original receipts
 // (payments.overpayment_amount) and the recorded allocations
 // (credit_allocations) — nothing is merged, double-counted or invented.
-function appendCreditConsolidation(msg, cons, payment = null, allocation = null) {
+function appendCreditConsolidation(msg, cons, payment = null, allocation = null, paidUpTo = null) {
   if (!cons || !cons.has_activity || !cons.receipts.length) return msg;
   const fmt = (v) => Number(v || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   const currentOverpayment = Number((allocation && allocation.overpayment) ?? payment?.overpayment_amount ?? 0);
@@ -355,6 +356,14 @@ function appendCreditConsolidation(msg, cons, payment = null, allocation = null)
   }
   if (Number(cons.advance_rent_balance) > 0) {
     lines.push(`Advance rent: KES ${fmt(cons.advance_rent_balance)}${cons.advance_rent_until ? ` (paid up to ${cons.advance_rent_until})` : ''}`);
+  }
+  // Authoritative paid-up-to is shown only when supplied by the live helper.
+  // Normal rent confirmations without credit activity keep their exact wording.
+  if (paidUpTo && paidUpTo.paid_up_to) {
+    const d = new Date(`${paidUpTo.paid_up_to}T12:00:00`);
+    if (!Number.isNaN(d.getTime())) {
+      lines.push(`Rent Paid Up To: ${d.toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' })}`);
+    }
   }
   lines.push(`Credit balance: KES ${fmt(cons.remaining_credit)}`);
   lines.push(`Overpayment available (reconciled): KES ${fmt(available)}`);
