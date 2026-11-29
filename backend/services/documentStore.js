@@ -58,6 +58,7 @@ const DOC_NEVER_WRAP_KEYS = new Set([
   'logo_base64', 'status', 'status_class', 'priority_class', 'body_html',
   'allocation_html', 'payments_html', 'payments_section', 'paymentsSection',
   'overpayment_row', 'statusBadge', 'notesSection', 'mode_of_payment',
+  'allocation_section_html', 'advance_coverage_html', 'advance_coverage_block',
 ]);
 
 function escDocText(s) {
@@ -199,20 +200,71 @@ function formatBillingPeriod(bp) {
 const KES = (v) => 'KES ' + Number(v || 0).toLocaleString('en-KE', { maximumFractionDigits: 2 });
 const kesNumber = (v) => Number(v || 0).toLocaleString('en-KE', { maximumFractionDigits: 2 });
 
-function buildAllocationHtml(allocation) {
-  if (!allocation) {
-    return `
-      <tr>
-        <td>Rent payment received</td>
-        <td style="text-align: right;">{{amount_paid}}</td>
-      </tr>
-    `;
+// One authoritative textual rendering of the stored coverage plan. FULL months
+// are explicitly "FULLY PAID"; a remainder is explicitly "PARTIAL" with exact
+// days and the paid-up-to date. No component is folded into rent.
+function coverageBreakdown(e) {
+  if (e?.breakdown) return String(e.breakdown);
+  if (Array.isArray(e?.slots)) {
+    return e.slots
+      .filter((s) => Number(s.allocated || 0) > 0)
+      .map((s) => `${s.label || s.key || 'Charge'} ${KES(s.allocated)}`)
+      .join(' + ');
   }
+  return '';
+}
+
+function buildAdvanceCoverageRows(coverage) {
+  const months = Array.isArray(coverage?.months) ? coverage.months : [];
+  return months.map((e) => {
+    const status = e.full || e.status === 'FULL' || e.coverage_status === 'FULLY PAID'
+      ? 'FULLY PAID'
+      : 'PARTIAL';
+    const dayPart = status === 'PARTIAL'
+      ? ` · ${Number(e.days || 0)}/${Number(e.days_in_month || 0)} days · paid up to ${escDocText(store.formatMoneyDate(e.paid_up_to))}`
+      : ` · paid up to ${escDocText(store.formatMoneyDate(e.paid_up_to))}`;
+    const split = coverageBreakdown(e);
+    // The ACTUAL split is part of the allocation truth: KES 25,200 must be seen
+    // as rent 25,000 + garbage 200, never as an unexplained January advance.
+    const splitLine = split
+      ? `<div style="font-size:8.5px;color:#475569;margin-top:2px;">${escDocText(split)}</div>`
+      : '';
+    return `<tr><td>${escDocText(e.month || '')} — ${status}${dayPart}${splitLine}</td><td class="amt" style="text-align:right;">${KES(e.amount || 0)}</td></tr>`;
+  }).join('');
+}
+
+function buildAdvanceCoverageText(coverage) {
+  const months = Array.isArray(coverage?.months) ? coverage.months : [];
+  if (!months.length) return '';
+  return months.map((e) => e.display || `${e.month} — ${e.coverage_status || e.status} — ${KES(e.amount || 0)}`).join('; ');
+}
+
+function buildAdvanceCoverageBlock(coverage) {
+  const rows = buildAdvanceCoverageRows(coverage);
+  if (!rows) return '';
+  return `
+    <div class="advance-coverage">
+      <div style="font-weight:800;color:#1a4b8c;font-size:10px;letter-spacing:.04em;margin:6px 0 4px;">ADVANCE COVERAGE APPLIED</div>
+      <table style="width:100%;border-collapse:collapse;">
+        <thead><tr><th>Period</th><th style="text-align:right;">Actual amount allocated</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>`;
+}
+
+function buildAllocationHtml(allocation, payment, exactAmount = null) {
   const rows = [];
   const add = (label, value) => {
     const v = Number(value || 0);
-    if (v > 0) rows.push(`<tr><td>${label}</td><td style="text-align: right;">${KES(v)}</td></tr>`);
+    if (v > 0) rows.push(`<tr><td>${escDocText(label)}</td><td style="text-align: right;">${KES(v)}</td></tr>`);
   };
+
+  if (!allocation) {
+    // Only the CURRENT transaction's own amount may be shown. It is supplied
+    // by the caller from the original payment row; never from a prior receipt.
+    if (Number(exactAmount) > 0) add('Payment received', exactAmount);
+    return rows.join('');
+  }
 
   if (allocation.paymentType === 'deposit') {
     add('Deposit paid', allocation.depositSettled);
@@ -228,20 +280,50 @@ function buildAllocationHtml(allocation) {
     add('Rent settled', allocation.rentSettled);
   }
 
-  // Resolved-overpayment placement rows (future rent months / credit
-  // balance). Absent on regular payment allocations — existing receipt
-  // output is byte-for-byte unchanged for them.
-  if (Array.isArray(allocation.advanceMonths)) {
-    for (const m of allocation.advanceMonths) add(`Advance rent — ${m.month}`, m.amount);
+  // Audited slot-level coverage from THIS payment's saved resolution. Each
+  // row shows the real month and the actual rent/garbage/water split.
+  const plan = Array.isArray(allocation.advance_allocation)
+    ? allocation.advance_allocation
+    : (Array.isArray(allocation.advanceMonths) ? allocation.advanceMonths : []);
+  for (const e of plan) {
+    const status = e.full || e.status === 'FULL' || e.coverage_status === 'FULLY PAID'
+      ? 'FULLY PAID'
+      : 'PARTIAL';
+    const days = status === 'PARTIAL' && e.days
+      ? ` (${e.days}/${e.days_in_month} days, paid up to ${store.formatMoneyDate(e.paid_up_to)})`
+      : (e.paid_up_to ? ` (paid up to ${store.formatMoneyDate(e.paid_up_to)})` : '');
+    const parts = Array.isArray(e.slots)
+      ? e.slots.filter((s) => Number(s.allocated) > 0).map((s) => `${s.label} ${KES(s.allocated)}`).join(' + ')
+      : '';
+    add(`Advance rent — ${e.month || ''} — ${status}${days}${parts ? ` — ${parts}` : ''}`, e.amount);
   }
   if (Number(allocation.creditCredited || 0) > 0) {
     add('Credited to tenant credit balance', allocation.creditCredited);
   }
 
-  if (rows.length === 0) {
-    return `<tr><td>Payment received</td><td style="text-align: right;">{{amount_paid}}</td></tr>`;
+  if (rows.length === 0 && Number(exactAmount) > 0) {
+    add('Payment received', exactAmount);
   }
   return rows.join('');
+}
+
+// The Payment Allocation block is omitted entirely when the exact amount of
+// the payment being processed cannot be established. That prevents a receipt
+// from borrowing a previous receipt's amount or leaking {{amount_paid}}.
+function buildAllocationSectionHtml(allocation, payment, exactAmount) {
+  if (!Number.isFinite(Number(exactAmount)) || !(Number(exactAmount) > 0)) return '';
+  const rows = buildAllocationHtml(allocation, payment, exactAmount);
+  if (!rows) return '';
+  return `
+  <table>
+    <thead>
+      <tr>
+        <th>Payment Allocation</th>
+        <th style="text-align: right;">Amount</th>
+      </tr>
+    </thead>
+    <tbody>${rows}</tbody>
+  </table>`;
 }
 
 // SECURITY DEPOSIT UTILIZATION summary — appended INSIDE the existing payment
@@ -290,7 +372,12 @@ function nextRentDue(tenant, allocation) {
 }
 
 function buildReceiptHtml(tenant, payment, allocation, creditSummary = null) {
-  const amount = Number(payment?.amount || 0);
+  // AMOUNT PAID is STRICTLY this transaction's own amount, as stored on the
+  // original payment row. No historical receipt, running total or accumulated
+  // overpayment may contribute to this figure.
+  const rawAmount = payment?.amount;
+  const amount = Number(rawAmount);
+  const exactAmount = Number.isFinite(amount) && amount > 0 ? amount : null;
   const propertyName = tenant?.linked_house_name || tenant?.property_name || '';
   const housePaybill = tenant?.house_id || tenant?.house_paybill_number || '';
   const unitLabel = tenant?.unit_label || tenant?.tenant_code || '';
@@ -298,7 +385,9 @@ function buildReceiptHtml(tenant, payment, allocation, creditSummary = null) {
   const paymentType = payment?.payment_type === 'security_deposit_utilization' ? 'Security Deposit Utilization'
     : payment?.payment_type === 'deposit' ? 'Deposit'
       : payment?.payment_type === 'other' ? 'Other' : 'Rent';
-  const allocationHtml = buildAllocationHtml(allocation);
+  // No transaction amount, no Allocation block — never a historical amount or
+  // an unresolved {{amount_paid}} placeholder.
+  const allocationSectionHtml = buildAllocationSectionHtml(allocation, payment, exactAmount);
 
   // Rent period = billing_period (the rent cycle being paid), NOT payment_date
   const rentPeriod = payment?.billing_period
@@ -319,12 +408,12 @@ function buildReceiptHtml(tenant, payment, allocation, creditSummary = null) {
     tenant_phone: tenant?.phone_number || '—',
     tenant_national_id: tenant?.national_id || '—',
     tenant_code: tenant?.tenant_code || tenant?.id || '—',
-    amount_paid: KES(amount),
+    amount_paid: exactAmount != null ? kesNumber(exactAmount) : '—',
     payment_type: paymentType,
     payment_mode: payment?.payment_mode || '—',
     payment_status: payment?.status || 'Approved',
     mpesa_reference: mpesaRef,
-    allocation_html: allocationHtml,
+    allocation_section_html: allocationSectionHtml,
     remaining_balance: KES(allocation?.remainingBalance ?? 0),
     overpayment: KES(allocation?.overpayment ?? 0),
     next_due: nextRentDue(tenant, allocation),
@@ -393,6 +482,12 @@ async function buildOverpaymentReceiptHtml(tenant, payment, allocation, creditSu
   const nextDueDate = paidUpTo?.next_rent_due
     ? formatDate(paidUpTo.next_rent_due, { monthFull: true })
     : nextRentDue(tenant, allocation);
+  // The plan saved on THIS payment is the only source for the coverage rows.
+  // Later receipts, accumulated balances or a rebuilt marker never rewrite it.
+  const currentPlan = Array.isArray(allocation?.advance_allocation)
+    ? allocation.advance_allocation
+    : [];
+  const coverageBlock = buildAdvanceCoverageBlock({ months: currentPlan });
 
   return renderTemplate('overpayment_receipt.html', {
     date: displayPaymentDate(payment),
@@ -411,6 +506,8 @@ async function buildOverpaymentReceiptHtml(tenant, payment, allocation, creditSu
     advance_rent_allocated: kesNumber(currentOverpayment),
     available_overpayment: kesNumber(availableOverpayment),
     credit_balance: kesNumber(creditBalance),
+    advance_coverage_block: coverageBlock,
+    advance_coverage_text: buildAdvanceCoverageText({ months: currentPlan }),
   });
 }
 
@@ -445,6 +542,10 @@ function buildAccumulatedOverpaymentHtml(payment, allocation, creditSummary) {
     const advanceLine = Number(creditSummary.advance_rent_balance) > 0
       ? `<tr><td>Advance rent coverage</td><td class="amt">${fmt(creditSummary.advance_rent_balance)}${creditSummary.advance_rent_until ? ` <span class="cov">paid up to ${escDocText(formatDate(creditSummary.advance_rent_until, { monthFull: true }))}${advanceCoverageDays(creditSummary.advance_rent_until)}</span>` : ''}</td></tr>`
       : '';
+    const coverageText = buildAdvanceCoverageText(creditSummary.advance_coverage);
+    const coverageLine = coverageText
+      ? `<tr><td>Actual coverage applied</td><td class="amt">${escDocText(coverageText)}</td></tr>`
+      : '';
     return `
       <div class="op-summary">
         <div class="op-title">ACCUMULATED OVERPAYMENT SUMMARY</div>
@@ -454,7 +555,7 @@ function buildAccumulatedOverpaymentHtml(payment, allocation, creditSummary) {
           <tr class="tot"><td>Overpaid across receipts (incl. already applied)</td><td class="amt">${fmt(combined)}</td></tr>
           <tr><td>Amount already applied to rent/charges</td><td class="amt">${fmt(allocated)}</td></tr>
           <tr class="tot"><td>Overpayment available (reconciled)</td><td class="amt">${fmt(remaining)}</td></tr>
-          ${advanceLine}
+          ${advanceLine}${coverageLine}
         </table>
       </div>`;
   } catch (_) {
@@ -551,11 +652,22 @@ function buildResolutionAllocation(payment, resolution) {
   return {
     ...base,
     paymentType: base.paymentType || (payment?.payment_type === 'deposit' ? 'deposit' : 'rent'),
+    // The freshly resolved slot-level plan overrides any stale auto-plan saved
+    // at approval time. Both keys are kept so every receipt renderer reads the
+    // same audited month/amount/slot breakdown.
+    advance_allocation: isAdvance && months.length ? months : undefined,
+    advance_allocation_total: isAdvance && months.length
+      ? roundMoneyFromDoc(months.reduce((s, m) => s + Number(m.amount || 0), 0))
+      : undefined,
     advanceMonths: months.length ? months : undefined,
     creditCredited: credited > 0 ? credited : undefined,
     overpayment: 0,
     remainingBalance: Number(base.remainingBalance || 0),
   };
+}
+
+function roundMoneyFromDoc(n) {
+  return Math.round(Number(n || 0) * 100) / 100;
 }
 
 /**
@@ -732,6 +844,7 @@ function buildTenantStatementHtml(statement, statementNo, dateISO) {
       ? formatDate(s.next_rent_due_from_paid_up_to, { monthFull: true })
       : (tenant.rent_due_date ? formatDate(tenant.rent_due_date, { monthFull: true }) : '—'),
     credit_line: creditLine,
+    advance_coverage_block: buildAdvanceCoverageBlock(s.advance_coverage),
     payments_html: statementPaymentRows(statement.payments, s.period_label),
     invoices_html: statementInvoiceRows(statement.invoices, s.period_label),
     payment_instructions: (house.payment_instructions || 'Kindly settle any outstanding balance at your earliest convenience.').replace(/\{\{TENANT_CODE\}\}/gi, tenant.tenant_code || ''),
@@ -871,6 +984,7 @@ function buildRentInvoiceHtml(data, invoiceNo, dateISO) {
       : '',
     closing_balance: KES(data.closing_balance).replace('KES ', ''),
     payments_section: paymentsSection,
+    advance_coverage_block: buildAdvanceCoverageBlock(data.advance_coverage),
     pending_section: pendingSection,
     payment_instructions: (house.payment_instructions || 'Kindly settle the closing balance at your earliest convenience.').replace(/\{\{TENANT_CODE\}\}/gi, tenant.tenant_code || ''),
   });

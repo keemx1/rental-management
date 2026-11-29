@@ -674,6 +674,9 @@ router.get('/:id/profile', async (req, res) => {
         credit_balance: Number(tenant.credit_balance || 0),
         advance_rent_until: tenant.advance_rent_until || null,
         advance_rent_balance: Number(tenant.advance_rent_balance || 0),
+        advance_coverage: paidUpTo?.advance_coverage || store.reconstructAdvanceCoverage(tenant),
+        monthly_obligation: paidUpTo?.monthly_obligation ?? store.monthlyBillingObligation(tenant),
+        obligation_breakdown: paidUpTo?.obligation_breakdown || store.monthlyChargeSlots(tenant),
         rent_paid_up_to: paidUpTo?.paid_up_to || null,
         rent_paid_up_to_month: paidUpTo?.paid_up_to_month || null,
         next_rent_due_from_paid_up_to: paidUpTo?.next_rent_due || null,
@@ -821,7 +824,7 @@ router.post('/:id/resolve-overpayment', async (req, res) => {
     let messageBody;
 
     if (choice === 'advance_rent') {
-      result = await store.allocateAdvanceRent(tenant.tenant_code, numOverpayment, months);
+      result = await store.allocateAdvanceRent(tenant.tenant_code, numOverpayment, months, payment_id);
       messageBody = buildAdvanceRentConfirmation(tenant, payment, result);
     } else {
       result = await store.allocateCreditBalance(tenant.tenant_code, numOverpayment);

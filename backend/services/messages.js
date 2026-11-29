@@ -69,7 +69,22 @@ function buildMonthlyInitialReminder(tenant) {
   );
 }
 
-function buildPaymentConfirmation(tenant, payment, allocation) {
+// Next rent due comes from the SAME authoritative paid-up-to helper used by
+// receipts, statements and dashboards. Never derive it from +1 calendar month.
+function formatOrdinalDate(iso) {
+  if (!iso) return null;
+  const d = new Date(`${String(iso).slice(0, 10)}T12:00:00`);
+  if (Number.isNaN(d.getTime())) return null;
+  const day = d.getDate();
+  return `${day}${ordinalSuffix(day)} ${FULL_MONTHS[d.getMonth()]} ${d.getFullYear()}`;
+}
+
+function authoritativeNextDue(tenant, paidUpTo = null) {
+  const authoritative = paidUpTo || (tenant ? store.computeRentPaidUpTo(tenant, []) : null);
+  return authoritative?.next_rent_due ? formatOrdinalDate(authoritative.next_rent_due) : null;
+}
+
+function buildPaymentConfirmation(tenant, payment, allocation, paidUpTo = null) {
   const name = fullNameUpper(tenant.name);
   const amount = Number(payment.amount || 0);
   const formattedAmount = formatKes(amount);
@@ -99,7 +114,8 @@ function buildPaymentConfirmation(tenant, payment, allocation) {
   }
 
   const nextDueMonth = new Date(billingYear, FULL_MONTHS.indexOf(billingMonth) + 1, 1);
-  const nextDue = `5th ${FULL_MONTHS[nextDueMonth.getMonth()]} ${nextDueMonth.getFullYear()}`;
+  const nextDue = authoritativeNextDue(tenant, paidUpTo)
+    || `5th ${FULL_MONTHS[nextDueMonth.getMonth()]} ${nextDueMonth.getFullYear()}`;
 
   const num = (v) => Number(v || 0);
 
@@ -314,14 +330,14 @@ async function sendNewTenancyConfirmation(tenant, payment, allocation) {
 }
 
 async function sendPaymentConfirmation(tenant, payment, allocation) {
-  let body = buildPaymentConfirmation(tenant, payment, allocation);
+  let paidUpTo = null;
+  try { paidUpTo = await store.getRentPaidUpTo(tenant.tenant_code).catch(() => null); } catch (_) {}
+  let body = buildPaymentConfirmation(tenant, payment, allocation, paidUpTo);
   // Overpayment transparency: append the CONSOLIDATED credit summary so the
   // acknowledgement shows previous overpayment(s) + this payment + how the
   // combined credit was allocated (receipts themselves stay unchanged).
   try {
-    const store = require('../storage/store');
     const cons = await store.getOverpaymentConsolidation(tenant.tenant_code);
-    const paidUpTo = await store.getRentPaidUpTo(tenant.tenant_code).catch(() => null);
     body = appendCreditConsolidation(body, cons, payment, allocation, paidUpTo);
   } catch (_) {}
   return sendReceiptText(tenant, body, 'Payment Confirmation');
@@ -465,7 +481,9 @@ function buildAdvanceRentConfirmation(tenant, payment, advanceResult) {
     let partialDateStr = null;
 
     for (const entry of advanceResult.allocation) {
-      const isPartial = entry.month.includes('partial');
+      const isPartial = entry.full === false
+        || entry.status === 'PARTIAL'
+        || String(entry.month).toLowerCase().includes('partial');
       if (isPartial) {
         const match = entry.month.match(/^(\w+)\s+(\d{4})/);
         if (match) {
@@ -504,15 +522,9 @@ function buildAdvanceRentConfirmation(tenant, payment, advanceResult) {
 
   msg += ` Transaction Ref: ${ref}.`;
 
-  if (advanceResult && advanceResult.advanceRentUntil) {
-    const untilDate = new Date(advanceResult.advanceRentUntil + 'T12:00:00');
-    let nextDueDate;
-    if (advanceResult.partialAmount > 0) {
-      nextDueDate = new Date(untilDate.getFullYear(), untilDate.getMonth(), 5);
-    } else {
-      nextDueDate = new Date(untilDate.getFullYear(), untilDate.getMonth() + 1, 5);
-    }
-    msg += ` Next Rent Due: 5th ${FULL_MONTHS[nextDueDate.getMonth()]} ${nextDueDate.getFullYear()}.`;
+  const authoritativeAdvanceDue = authoritativeNextDue(tenant);
+  if (authoritativeAdvanceDue) {
+    msg += ` Next Rent Due: ${authoritativeAdvanceDue}.`;
   }
 
   msg += ` Thank you.`;
@@ -533,6 +545,8 @@ function buildCreditBalanceConfirmation(tenant, payment, overpayment, creditResu
   const currentYear = now.getFullYear();
   const nextDueMonth = new Date(now);
   nextDueMonth.setMonth(nextDueMonth.getMonth() + 1);
+  const authoritativeDue = authoritativeNextDue(tenant)
+    || `5th ${FULL_MONTHS[nextDueMonth.getMonth()]} ${nextDueMonth.getFullYear()}`;
 
   let msg = '';
   if (receiptNo) msg += `Receipt No.: ${receiptNo}\n\n`;
@@ -541,7 +555,7 @@ function buildCreditBalanceConfirmation(tenant, payment, overpayment, creditResu
   if (houseName) msg += `, ${houseName}`;
   msg += ` has been successfully received by GUTENBERG ELITE HOME & PROPERTY MANAGEMENTS.`;
   msg += ` Your account for ${currentMonthName} ${currentYear} is fully paid with no outstanding balance.`;
-  msg += ` Transaction Ref: ${ref}. Next rent due: 5th ${FULL_MONTHS[nextDueMonth.getMonth()]} ${nextDueMonth.getFullYear()}. Thank you.`;
+  msg += ` Transaction Ref: ${ref}. Next rent due: ${authoritativeDue}. Thank you.`;
   return msg;
 }
 

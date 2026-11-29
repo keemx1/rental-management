@@ -13,7 +13,7 @@ import { stagePhoto, stagedMediaFor, markMediaSynced } from './offline-media.js'
 import { detectWaterAnomaly } from './water-anomaly.js';
 import { prepareAgreementFiles } from './agreement-scan.js';
 
- const GEHM_VERSION = 'v111';
+ const GEHM_VERSION = 'v112';
 try { console.log(`[GEHM] app ${GEHM_VERSION} loaded`); } catch (_) {}
 try {
   const vEl = document.getElementById('gehm-version');
@@ -707,6 +707,18 @@ function renderTenantCreditPanel(oc, s = {}) {
       const advancePaidUp = s.rent_paid_up_to || oc.rent_paid_up_to || null;
       parts.push(`<div>Advance rent: <span class="text-emerald-300">${fmt(oc.advance_rent_balance)}</span>${advancePaidUp ? ` <span class="text-slate-500">(Rent Paid Up To ${escapeHtml(longDate(advancePaidUp))})</span>` : (oc.advance_rent_until ? ` <span class="text-slate-500">(marker ${escapeHtml(String(oc.advance_rent_until).slice(0, 10))})</span>` : '')}</div>`);
     }
+    // Actual slot-level coverage from the authoritative backend plan: FULL /
+    // PARTIAL, exact days and the exact rent + garbage + water split. Never
+    // recompute this in the browser from rent alone.
+    const coverage = oc.advance_coverage || s.advance_coverage || null;
+    if (coverage) {
+      if (Number(coverage.monthly_obligation) > 0) {
+        parts.push(`<div class="text-slate-400">Monthly obligation: <span class="font-mono">${fmt(coverage.monthly_obligation)}</span></div>`);
+      }
+      for (const entry of (coverage.months || [])) {
+        parts.push(`<div class="font-mono text-xs ${entry.full ? 'text-emerald-300' : 'text-amber-300'}">${escapeHtml(entry.display || `${entry.month} — ${entry.coverage_status || entry.status} — ${fmt(entry.amount)}`)}</div>`);
+      }
+    }
     allocs.innerHTML = parts.join('') || '<div class="text-slate-500">No allocations recorded yet.</div>';
   }
 }
@@ -1268,6 +1280,42 @@ function monthPrefix(date) {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
 }
 
+// The browser never recomputes rent-only coverage. It consumes the same
+// obligation breakdown the backend uses for approvals, receipts and PDFs.
+function normalizeObligationSlots(breakdown, rentAmount) {
+  const labels = { rent: 'Rent', garbage: 'Garbage fee', water: 'Water charges', charges: 'Charges' };
+  let slots = [];
+  if (Array.isArray(breakdown)) {
+    slots = breakdown.map((s) => ({
+      key: s.key || 'charge', label: s.label || labels[s.key] || 'Charge', amount: Number(s.amount || 0),
+    }));
+  } else if (breakdown && typeof breakdown === 'object') {
+    slots = Object.entries(breakdown).map(([key, amount]) => ({
+      key, label: labels[key] || 'Charge', amount: Number(amount || 0),
+    }));
+  }
+  slots = slots.filter((s) => s.amount > 0.005);
+  if (!slots.length && Number(rentAmount) > 0) {
+    slots = [{ key: 'rent', label: 'Rent', amount: Number(rentAmount) }];
+  }
+  return slots;
+}
+
+function allocateSlotsForMonth(slots, available) {
+  let left = Number(available || 0);
+  const details = [];
+  let allocated = 0;
+  let full = slots.length > 0;
+  for (const slot of slots) {
+    const take = Math.min(Math.max(0, left), Number(slot.amount || 0));
+    allocated += take;
+    left -= take;
+    if (take + 0.005 < Number(slot.amount || 0)) full = false;
+    if (take > 0.005) details.push(`${slot.label} KES ${take.toLocaleString('en-US', { maximumFractionDigits: 2 })}`);
+  }
+  return { allocated, remaining: Math.max(0, left), full, details };
+}
+
 async function openAdvanceMonthsModal(tenantId, paymentId, overpayment, tenantCode, pendingId) {
   const modal = document.getElementById('advance-months-modal');
   const hint = document.getElementById('advance-months-hint');
@@ -1280,16 +1328,28 @@ async function openAdvanceMonthsModal(tenantId, paymentId, overpayment, tenantCo
   document.getElementById('advance-months-amount').textContent = formatKes(overpayment);
   hint.textContent = '';
 
-  let rentAmount = 0;
-  let rentPaidThisMonth = 0;
+  let tenantInfo = null;
+  let summary = {};
   try {
-    const t = await api.tenant(tenantId);
-    rentAmount = Number(t?.tenant?.rent_amount || 0);
-    rentPaidThisMonth = Number(t?.tenant?.rent_paid_this_month || 0);
-  } catch (_) { /* ignore */ }
+    if (tenantCode) {
+      const profile = await api.tenantProfile(tenantCode);
+      tenantInfo = profile?.tenant || null;
+      summary = profile?.summary || {};
+    }
+  } catch (_) { /* fall back to the tenant endpoint below */ }
+  if (!tenantInfo) {
+    try { tenantInfo = (await api.tenant(tenantId))?.tenant || null; } catch (_) { /* ignore */ }
+  }
+  const rentAmount = Number(tenantInfo?.rent_amount || 0);
+  const rentPaidThisMonth = Number(tenantInfo?.rent_paid_this_month || 0);
+  const slots = normalizeObligationSlots(summary.obligation_breakdown, rentAmount);
+  const obligationAmount = Number(summary.monthly_obligation || 0)
+    || slots.reduce((sum, s) => sum + s.amount, 0);
   modal.dataset.rentAmount = rentAmount;
   modal.dataset.rentPaidThisMonth = rentPaidThisMonth;
   modal.dataset.overpayment = overpayment;
+  modal.dataset.obligationAmount = obligationAmount;
+  modal.dataset.obligationSlots = JSON.stringify(slots);
 
   const now = new Date();
   const firstMonth = new Date(now.getFullYear(), now.getMonth() + 1, 1);
@@ -1299,16 +1359,20 @@ async function openAdvanceMonthsModal(tenantId, paymentId, overpayment, tenantCo
     options.push({ prefix: monthPrefix(d), label: `${MONTH_NAMES[d.getMonth()]} ${d.getFullYear()}` });
   }
 
-  // Default selection: the consecutive future months the overpayment covers.
+  // Default selection: consecutive months whose FULL obligation (rent + every
+  // configured recurring charge) is actually funded by this transaction.
   const checked = new Set();
-  if (rentAmount > 0 && overpayment > 0) {
+  if (obligationAmount > 0 && overpayment > 0) {
     let remaining = overpayment;
     let idx = 0;
-    while (remaining > 0 && idx < options.length) {
+    while (remaining > 0.005 && idx < options.length) {
       checked.add(options[idx].prefix);
-      remaining -= Math.min(rentAmount, remaining);
+      const monthPlan = allocateSlotsForMonth(slots, remaining);
+      if (monthPlan.full) remaining = monthPlan.remaining;
+      else break;
       idx++;
     }
+    if (remaining > 0.005 && idx < options.length) checked.add(options[idx].prefix);
   }
 
   document.getElementById('advance-months-list').innerHTML = options
@@ -1335,43 +1399,40 @@ function renderAdvanceCoverage() {
   const el = document.getElementById('advance-months-coverage');
   const modal = document.getElementById('advance-months-modal');
   if (!el || !modal) return;
-  const rentAmount = Number(modal.dataset.rentAmount || 0);
-  const rentPaidThisMonth = Number(modal.dataset.rentPaidThisMonth || 0);
   const overpayment = Number(modal.dataset.overpayment || 0);
+  const obligationAmount = Number(modal.dataset.obligationAmount || 0);
+  let slots = [];
+  try { slots = JSON.parse(modal.dataset.obligationSlots || '[]'); } catch (_) { slots = []; }
   const prefixes = Array.from(document.querySelectorAll('#advance-months-list .advance-month-check:checked'))
     .map((cb) => cb.value)
     .sort();
-  if (rentAmount <= 0 || overpayment <= 0 || !prefixes.length) {
+  if (!(obligationAmount > 0) || !(overpayment > 0) || !prefixes.length) {
     el.textContent = '';
     el.style.display = 'none';
     return;
   }
 
-  const remainingThisMonth = Math.max(0, rentAmount - rentPaidThisMonth);
-  let remaining = overpayment - remainingThisMonth;
-  if (remaining < 0) remaining = 0;
-
-  let endDate = null;
-  let coveredMonths = 0;
-  for (const p of prefixes) {
-    if (remaining <= 0) break;
-    const [y, m] = p.split('-').map(Number);
+  let remaining = overpayment;
+  const lines = [];
+  for (const prefix of prefixes) {
+    if (remaining <= 0.005) break;
+    const plan = allocateSlotsForMonth(slots, remaining);
+    if (!(plan.allocated > 0)) continue;
+    const [y, m] = prefix.split('-').map(Number);
     const daysInMonth = new Date(y, m, 0).getDate();
-    const settle = Math.min(rentAmount, remaining);
-    coveredMonths++;
-    if (settle >= rentAmount) {
-      endDate = new Date(y, m - 1, daysInMonth);
-    } else {
-      const coveredDays = Math.ceil((settle / rentAmount) * daysInMonth);
-      endDate = new Date(y, m - 1, Math.min(coveredDays, daysInMonth));
-    }
-    remaining -= settle;
+    const coveredDays = plan.full ? daysInMonth : Math.min(daysInMonth, Math.max(2, Math.ceil((plan.allocated / obligationAmount) * daysInMonth)));
+    const paidUpTo = `${coveredDays} ${MONTH_NAMES[m - 1]} ${y}`;
+    const label = `${MONTH_NAMES[m - 1]} ${y} — ${plan.full ? 'FULLY PAID' : 'PARTIAL'} — KES ${plan.allocated.toLocaleString('en-US', { maximumFractionDigits: 2 })} (${plan.details.join(' + ')}) — ${plan.full ? 'paid up to' : `${coveredDays}/${daysInMonth} days, paid up to`} ${paidUpTo}`;
+    lines.push(label);
+    remaining = plan.remaining;
   }
 
   el.style.display = '';
-  if (endDate) {
-    const untilStr = `${ordinalDay(endDate.getDate())} ${MONTH_NAMES[endDate.getMonth()]} ${endDate.getFullYear()}`;
-    el.textContent = `Advance rent covers ${coveredMonths} month(s) and is paid up to ${untilStr}.`;
+  el.style.whiteSpace = 'pre-line';
+  if (lines.length) {
+    el.textContent = lines.join('\n') + (remaining > 0.005
+      ? `\nRemainder KES ${remaining.toLocaleString('en-US', { maximumFractionDigits: 2 })} stays as advance balance.`
+      : '');
   } else {
     el.textContent = 'Advance rent amount cannot be fully placed into the selected month(s); the remainder stays as advance balance.';
   }
