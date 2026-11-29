@@ -5,8 +5,28 @@ const ExcelJS = require('exceljs');
 const { streamWorkbook } = require('../services/excelStream');
 const { resolveLogoPath, getLogoExtension } = require('../services/logo');
 const { finishSheet } = require('../services/excelFormat');
+const { validateEnhancedReportSync } = require('../services/reportSync');
 
 const router = express.Router();
+
+/**
+ * Read-only export gate. Nothing is rewritten to pass a check: a mismatch is
+ * surfaced to the caller so stale/disconnected figures cannot be exported.
+ */
+function enforceReportSync(res, data, workbook = null) {
+  const validation = validateEnhancedReportSync(data, workbook);
+  if (validation.ok) return validation;
+  console.error('[Enhanced Report Sync]', validation.failures.join(', '));
+  if (!res.headersSent) {
+    res.status(409).json({
+      error: 'Enhanced report synchronization verification failed',
+      failures: validation.failures,
+      validation,
+    });
+  }
+  return validation;
+}
+
 router.use(requireAuthActive);
 
 // ─── Water Bill Report (read-only reporting over recorded invoices) ───────
@@ -98,7 +118,9 @@ router.get('/:month/enhanced', async (req, res) => {
     const { month } = req.params;
     const housePaybill = req.query.house_paybill || null;
     const data = await store.buildEnhancedMonthlyReport(month, housePaybill);
-    res.json({ report: data });
+    const validation = enforceReportSync(res, data);
+    if (!validation.ok) return;
+    res.json({ report: data, sync_validation: validation });
   } catch (err) {
     console.error('[Enhanced Report]', err);
     res.status(500).json({ error: 'Failed to generate enhanced report: ' + err.message });
@@ -207,9 +229,11 @@ router.post('/:month/enhanced/excel', async (req, res) => {
     // property (first data row 7 → last populated row).
     const firstDataRow = 7;
     let lastDataRow = firstDataRow - 1;
-    const mainRowByUnit = new Map();
+    // Key by position, not by unit label: the same label can legitimately
+    // exist in two properties, and every row must keep its own drill-down.
+    const mainRowByIndex = new Map();
     const rentPaidFormulaByRow = new Map();
-    for (const u of data.units) {
+    for (const [unitIndex, u] of data.units.entries()) {
       const r = ws.addRow([
         u.unit_number,
         Number(u.water || 0), Number(u.garbage || 0), Number(u.penalty || 0),
@@ -221,7 +245,7 @@ router.post('/:month/enhanced/excel', async (req, res) => {
       ]);
       lastDataRow = r.number;
       const n = r.number;
-      mainRowByUnit.set(u.unit_number, n);
+      mainRowByIndex.set(unitIndex, n);
       // Rent Due = Water + Garbage + Penalty + Monthly Rent + signed B/F.
       // Deposit is preserved in column Q but is deliberately excluded.
       r.getCell(7).value = { formula: `SUM(B${n}:F${n})`, result: Number(u.rent_due || 0) };
@@ -385,12 +409,31 @@ router.post('/:month/enhanced/excel', async (req, res) => {
       r.getCell(5).numFmt = '#,##0';
     }
 
+    // ─── UNIT SEQUENCE VERIFICATION (read-only flags) ─────────────────────
+    // Missing/extra/variant records are surfaced for verification. Nothing is
+    // created, renamed, merged or deleted to make a sequence look complete.
+    const sequenceIssues = (data.unit_sequence_audit && data.unit_sequence_audit.issues) || [];
+    if (sequenceIssues.length) {
+      const seqTitle = ws.addRow(['UNIT SEQUENCE VERIFICATION — REVIEW FLAGS']);
+      ws.mergeCells(`A${seqTitle.number}:${lastCol}${seqTitle.number}`);
+      ws.getCell(`A${seqTitle.number}`).font = { bold: true, size: 11, color: { argb: 'FFB45309' } };
+      for (const issue of sequenceIssues) {
+        const r = ws.addRow([`⚠ ${issue.type}`, `${issue.property} / ${issue.unit}`, issue.reason]);
+        r.getCell(1).font = { bold: true, size: 9, color: { argb: 'FFB45309' } };
+        r.getCell(2).font = { size: 9 };
+        r.getCell(3).font = { size: 9 };
+      }
+    } else {
+      const r = ws.addRow(['Unit sequence verification', 'OK — all registered units follow the canonical order.']);
+      r.getCell(1).font = { bold: true, size: 9, color: { argb: 'FF16A34A' } };
+    }
+
     // ─── RENT PAID BREAKDOWN (click the consolidated amount) ──────────────
     // Every individual qualifying payment is listed with its applied amount,
     // actual payment date, receipt, reference and method. SUM of this section
     // equals the consolidated Rent Paid cell exactly. Full cash history
     // (including deposits) remains on the Payment History sheet.
-    const breakdownAnchorByUnit = new Map();
+    const breakdownAnchorByIndex = new Map();
     const breakdownTitle = ws.addRow(['RENT PAID BREAKDOWN — INDIVIDUAL PAYMENTS']);
     ws.mergeCells(`A${breakdownTitle.number}:N${breakdownTitle.number}`);
     ws.getCell(`A${breakdownTitle.number}`).font = { bold: true, size: 12 };
@@ -405,7 +448,7 @@ router.post('/:month/enhanced/excel', async (req, res) => {
     bdHdr.eachCell(c => { c.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true }; });
     const breakdownFirstRow = bdHdr.number + 1;
     let breakdownLastRow = breakdownFirstRow - 1;
-    for (const u of data.units) {
+    for (const [unitIndex, u] of data.units.entries()) {
       for (const p of (u.payments || [])) {
         const applied = Number(p.qualifying_amount || 0);
         if (Math.abs(applied) < 0.005) continue; // deposit-only row stays in Payment History
@@ -419,7 +462,7 @@ router.post('/:month/enhanced/excel', async (req, res) => {
         breakdownLastRow = r.number;
         r.getCell(7).numFmt = '#,##0.##';
         r.getCell(8).numFmt = '#,##0.##';
-        if (!breakdownAnchorByUnit.has(u.unit_number)) breakdownAnchorByUnit.set(u.unit_number, r.number);
+        if (!breakdownAnchorByIndex.has(unitIndex)) breakdownAnchorByIndex.set(unitIndex, r.number);
       }
       const priorCredit = Number(u.prior_credit || 0);
       if (priorCredit > 0) {
@@ -431,7 +474,7 @@ router.post('/:month/enhanced/excel', async (req, res) => {
         breakdownLastRow = r.number;
         r.getCell(7).numFmt = '#,##0.##';
         r.getCell(8).numFmt = '#,##0.##';
-        if (!breakdownAnchorByUnit.has(u.unit_number)) breakdownAnchorByUnit.set(u.unit_number, r.number);
+        if (!breakdownAnchorByIndex.has(unitIndex)) breakdownAnchorByIndex.set(unitIndex, r.number);
       }
     }
     if (breakdownLastRow < breakdownFirstRow) {
@@ -451,9 +494,9 @@ router.post('/:month/enhanced/excel', async (req, res) => {
     // column Q) while making the displayed number itself clickable. ExcelJS can
     // serialise a hyperlink OR a formula per cell, never both; HYPERLINK gives
     // us both behaviours in the one cell.
-    for (const u of data.units) {
-      const mainRow = mainRowByUnit.get(u.unit_number);
-      const anchor = breakdownAnchorByUnit.get(u.unit_number);
+    for (const [unitIndex, u] of data.units.entries()) {
+      const mainRow = mainRowByIndex.get(unitIndex);
+      const anchor = breakdownAnchorByIndex.get(unitIndex);
       if (!mainRow || !anchor) continue;
       const paidCell = ws.getRow(mainRow).getCell(8);
       const paidFormula = rentPaidFormulaByRow.get(mainRow);
@@ -517,9 +560,9 @@ router.post('/:month/enhanced/excel', async (req, res) => {
     const phFirstDataRow = 5;
 
     // Anchor (first Payment History row) per unit for the drill-down links.
-    const phAnchorByUnit = new Map();
+    const phAnchorByIndex = new Map();
     let phTotal = 0;
-    for (const u of data.units) {
+    for (const [unitIndex, u] of data.units.entries()) {
       const pays = u.payments || [];
       if (pays.length === 0) continue;
       for (const p of pays) {
@@ -532,7 +575,7 @@ router.post('/:month/enhanced/excel', async (req, res) => {
           p.charge_allocated || null, p.payment_mode, p.status, p.billing_period,
           Number(p.qualifying_amount || 0),
         ]);
-        if (!phAnchorByUnit.has(u.unit_number)) phAnchorByUnit.set(u.unit_number, r.number);
+        if (!phAnchorByIndex.has(unitIndex)) phAnchorByIndex.set(unitIndex, r.number);
         phTotal++;
       }
     }
@@ -551,10 +594,10 @@ router.post('/:month/enhanced/excel', async (req, res) => {
     // ─── EXPANDABLE PAYMENT DETAILS (column N) ─────────────────────────────
     // One clickable link per tenant to EVERY genuine transaction in Payment
     // History. The consolidated amount itself links to the breakdown section.
-    for (const u of data.units) {
-      const rowNum = mainRowByUnit.get(u.unit_number);
+    for (const [unitIndex, u] of data.units.entries()) {
+      const rowNum = mainRowByIndex.get(unitIndex);
       if (!rowNum) continue;
-      const anchor = phAnchorByUnit.get(u.unit_number);
+      const anchor = phAnchorByIndex.get(unitIndex);
       const cell = ws.getRow(rowNum).getCell(14);
       if (anchor) {
         cell.value = {
@@ -583,6 +626,10 @@ router.post('/:month/enhanced/excel', async (req, res) => {
       LS.buildReconciliationSheet(workbook, data, pack, fig, monthLabel, propLabel);
     }
 
+    // Verify every worksheet and cross-sheet total BEFORE streaming the file.
+    const sync = enforceReportSync(res, data, workbook);
+    if (!sync.ok) return;
+
     // Save & stream
     const today = new Date().toISOString().slice(0, 10);
     const safeProp = (data.property_name || 'All').replace(/[^A-Za-z0-9]/g, '_');
@@ -601,6 +648,8 @@ router.post('/:month/enhanced/pdf', async (req, res) => {
     const { month } = req.params;
     const housePaybill = req.body?.house_paybill || null;
     const data = await store.buildEnhancedMonthlyReport(month, housePaybill);
+    const sync = enforceReportSync(res, data);
+    if (!sync.ok) return;
     const pack = await store.buildLandlordPack(month, housePaybill);
     const { deriveFigures } = require('../services/landlordSheets');
     const f = deriveFigures(data, pack);

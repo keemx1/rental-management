@@ -187,6 +187,17 @@ function buildExecutiveSummarySheet(workbook, data, pack, monthLabel, propLabel)
   if (f.configuredUnits != null && f.configuredUnits !== f.totalUnits) {
     kpiRow(ws, '⚠ Configured units vs records', `${f.configuredUnits} configured vs ${f.totalUnits} unit records — investigate (see Unit Integrity Audit)`, { bold: true });
   }
+  const sequenceIssues = (data.unit_sequence_audit && data.unit_sequence_audit.issues) || [];
+  if (sequenceIssues.length) {
+    for (const issue of sequenceIssues.slice(0, 12)) {
+      kpiRow(ws, `⚠ Unit sequence: ${issue.type}`, `${issue.property} / ${issue.unit} — ${issue.reason}`, { bold: true });
+    }
+    if (sequenceIssues.length > 12) {
+      kpiRow(ws, '⚠ Unit sequence: further flags', `${sequenceIssues.length - 12} additional verification flags in the JSON report.`, { bold: true });
+    }
+  } else {
+    kpiRow(ws, 'Unit sequence verification', 'All registered units follow the canonical property/block/natural-number order.');
+  }
   ws.addRow([]);
   sectionTitle(ws, lastCol, 'MONTHLY CHARGES & COLLECTIONS', DARK_BLUE);
   kpiRow(ws, 'Total monthly charges (Rent Due)', f.totalCharges, { numFmt: '#,##0', bold: true });

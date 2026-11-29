@@ -2,6 +2,7 @@
 
 const crypto = require('crypto');
 const { pool } = require('../config/database');
+const { sortUnitRecords } = require('../services/unitOrder');
 
 // A confirmed future tenancy is a NEW occupancy, even when it takes over an
 // existing vacant unit row. Its settlement identity must never be reused.
@@ -41,7 +42,13 @@ async function listFutureTenancies(filters = {}) {
      ORDER BY ft.created_at DESC`,
     params
   );
-  return result.rows;
+  // Registration views inherit the same canonical property/block/natural-unit
+  // order as the tenant register and every report. Sorting complete rows keeps
+  // each booking, payment total and note with its own unit.
+  return sortUnitRecords(result.rows, {
+    propertyOf: (r) => r.property_name || '',
+    unitOf: (r) => r.unit_label || r.tenant_code || '',
+  });
 }
 
 // ─── Get Future Tenancy ────────────────────────────────────────────────────

@@ -3,6 +3,12 @@
  */
 const crypto = require('crypto');
 const { query, pool } = require('../config/database');
+const {
+  auditUnitSequence,
+  sortUnitRecords,
+  unitToken,
+  normaliseProperty,
+} = require('../services/unitOrder');
 
 // Immutable settlement ownership IDs. tenant_code is only a reusable unit
 // label and must never be used as the primary link for exit settlements.
@@ -172,7 +178,13 @@ async function listTenants(filters = {}) {
   q += ' ORDER BY name ASC';
   
   const res = await query(q, params);
-  return res.rows.map(r => ({ ...r, rent_amount: Number(r.rent_amount), arrears: Number(r.arrears || 0), deposit_amount: Number(r.deposit_amount || 0), deposit_paid: Number(r.deposit_paid || 0), garbage_fee_amount: Number(r.garbage_fee_amount || 0), garbage_fee_paid: Number(r.garbage_fee_paid || 0), water_charge_amount: Number(r.water_charge_amount || 0), water_charge_paid: Number(r.water_charge_paid || 0), rent_paid_this_month: Number(r.rent_paid_this_month || 0), credit_balance: Number(r.credit_balance || 0), advance_rent_balance: Number(r.advance_rent_balance || 0), opening_advance_rent: Number(r.opening_advance_rent || 0), agreement_charge: Number(r.agreement_charge || 0), agreement_paid: Number(r.agreement_paid || 0), agreement_outstanding: Number(r.agreement_outstanding || 0) }));
+  const rows = res.rows.map(r => ({ ...r, rent_amount: Number(r.rent_amount), arrears: Number(r.arrears || 0), deposit_amount: Number(r.deposit_amount || 0), deposit_paid: Number(r.deposit_paid || 0), garbage_fee_amount: Number(r.garbage_fee_amount || 0), garbage_fee_paid: Number(r.garbage_fee_paid || 0), water_charge_amount: Number(r.water_charge_amount || 0), water_charge_paid: Number(r.water_charge_paid || 0), rent_paid_this_month: Number(r.rent_paid_this_month || 0), credit_balance: Number(r.credit_balance || 0), advance_rent_balance: Number(r.advance_rent_balance || 0), opening_advance_rent: Number(r.opening_advance_rent || 0), agreement_charge: Number(r.agreement_charge || 0), agreement_paid: Number(r.agreement_paid || 0), agreement_outstanding: Number(r.agreement_outstanding || 0) }));
+  // Canonical order at the data-source boundary: every UI list, export and
+  // downstream report built from tenants inherits the same unit sequence.
+  return sortUnitRecords(rows, {
+    propertyOf: (r) => r.property_name || r.house_name || '',
+    unitOf: (r) => r.unit_label || r.tenant_code || '',
+  });
 }
 
 async function getTenant(id, run) {
@@ -4692,12 +4704,11 @@ async function getPropertyCollectionReport(houseId, billingMonth) {
   const tenantFilter = houseId ? { house_id: houseId, exclude_vacant: false } : { exclude_vacant: false };
   const allTenants = await listTenants(tenantFilter);
 
-  // Sort by unit code (natural alphanumeric sort)
-  allTenants.sort((a, b) => {
-    const aCode = a.tenant_code || '';
-    const bCode = b.tenant_code || '';
-    return aCode.localeCompare(bCode, undefined, { numeric: true, sensitivity: 'base' });
-  });
+  // Canonical property/block/natural-unit order (never text-only A1/B10).
+  sortUnitRecords(allTenants, {
+    propertyOf: (r) => r.property_name || r.house_name || '',
+    unitOf: (r) => r.unit_label || r.tenant_code || '',
+  }).forEach((row, i) => { allTenants[i] = row; });
 
   // Get all approved payments for the billing month
   const monthStart = `${billingMonth}-01`;
@@ -4934,7 +4945,7 @@ async function getOutstandingBalances(house_id) {
   }
   q += ' ORDER BY h.house_name ASC, t.tenant_code ASC';
   const res = await query(q, params);
-  return res.rows.map(r => ({
+  const rows = res.rows.map(r => ({
     ...r,
     arrears: Number(r.arrears || 0),
     rent_due: Number(r.rent_due || 0),
@@ -4951,6 +4962,10 @@ async function getOutstandingBalances(house_id) {
     penalties_outstanding: Number(r.penalties_outstanding || 0),
     outstanding: Number(r.outstanding || 0),
   }));
+  return sortUnitRecords(rows, {
+    propertyOf: (r) => r.house_name || r.property_name || '',
+    unitOf: (r) => r.unit_label || r.tenant_code || '',
+  });
 }
 
 async function getUnpaidUnits(house_id) {
@@ -4978,10 +4993,14 @@ async function getUnpaidUnits(house_id) {
   }
   q += ' ORDER BY h.house_name ASC, t.tenant_code ASC';
   const res = await query(q, params);
-  return res.rows.map(r => ({
+  const rows = res.rows.map(r => ({
     ...r,
     rent_amount: Number(r.rent_amount || 0),
   }));
+  return sortUnitRecords(rows, {
+    propertyOf: (r) => r.house_name || r.property_name || '',
+    unitOf: (r) => r.unit_label || r.tenant_code || '',
+  });
 }
 
 async function getDepositsAndNewTenants(house_id, month) {
@@ -6595,14 +6614,14 @@ async function getTenantChargeSummary(housePaybill = null) {
   for (const r of penRes.rows) {
     penMap[r.tenant_code] = { pending_total: Number(r.pending_total || 0), pending_count: Number(r.pending_count || 0) };
   }
-  return res.rows.map((t) => {
+  const rows = res.rows.map((t) => {
     const pen = penMap[t.tenant_code] || { pending_total: 0, pending_count: 0 };
     const required = Number(t.deposit_amount || 0);
     const paid = Number(t.deposit_paid || 0);
     return {
       tenant_code: t.tenant_code,
       tenant_name: t.name || '',
-      unit_label: t.unit_label || '',
+      unit_label: t.unit_label || t.tenant_code || '',
       property_name: t.property_name || '',
       status: t.status || '',
       deposit_required: required,
@@ -6612,6 +6631,10 @@ async function getTenantChargeSummary(housePaybill = null) {
       penalties_count: pen.pending_count,
       agreement_outstanding: Number(t.agreement_outstanding || 0),
     };
+  });
+  return sortUnitRecords(rows, {
+    propertyOf: (r) => r.property_name,
+    unitOf: (r) => r.unit_label,
   });
 }
 
@@ -6637,6 +6660,12 @@ async function buildLandlordPack(month, housePaybill = null) {
       waterByHouse.push(null);
     }
   }
+  const orderedWater = sortUnitRecords(waterByHouse.filter(Boolean), {
+    propertyOf: (r) => r.property_name || '',
+    unitOf: () => '',
+  });
+  waterByHouse.length = 0;
+  waterByHouse.push(...orderedWater);
   const waterTotals = waterByHouse.filter(Boolean).reduce((s, w) => ({
     total_units: s.total_units + w.totals.total_units,
     occupied_units: s.occupied_units + w.totals.occupied_units,
@@ -6786,7 +6815,7 @@ async function buildEnhancedMonthlyReport(month, housePaybill) {
   }
 
   // Build unit-by-unit table
-  const units = [];
+  let units = [];
   const statusCounts = { CLEARED: 0, PARTIALLY_PAID: 0, UNPAID: 0, VACANT: 0, BOOKED: 0, OVERPAYMENT: 0 };
   let totalRentDue = 0, totalRentPaid = 0, totalDepositCollected = 0;
   let totalWaterCharges = 0, totalWaterCollected = 0, totalPenalties = 0;
@@ -6801,7 +6830,10 @@ async function buildEnhancedMonthlyReport(month, housePaybill) {
     // Vacant unit
     if (t.status === 'Vacant') {
       units.push({
-        unit_number: t.unit_label || t.tenant_code, tenant_name: '— VACANT —',
+        unit_number: t.unit_label || t.tenant_code,
+        property_name: t.property_name || t.house_name || '',
+        house_paybill_number: t.house_paybill_number || '',
+        tenant_name: '— VACANT —',
         telephone: '', deposit: 0, water: 0, garbage: 0, penalty: 0, monthly_rent: Number(t.rent_amount || 0),
         balance_bf: 0, rent_due: 0, rent_paid: 0, receipt_no: '', transaction_ref: '',
         payment_date: '', balance: 0, status: 'VACANT', payment_mode: '',
@@ -7019,7 +7051,10 @@ async function buildEnhancedMonthlyReport(month, housePaybill) {
     const listReceipts = paymentDetail.map((d) => (d.receipt_number || '-') + ' (KES ' + Number(d.amount || 0).toLocaleString('en-KE') + ')').join('\n');
 
     units.push({
-      unit_number: t.unit_label || t.tenant_code, tenant_name: t.name,
+      unit_number: t.unit_label || t.tenant_code,
+      property_name: t.property_name || t.house_name || '',
+      house_paybill_number: t.house_paybill_number || '',
+      tenant_name: t.name,
       telephone: t.phone_number || '', deposit: depositDue, water: waterDue,
       garbage: garbageDue, penalty: penaltyTotal, monthly_rent: rentCharge,
       balance_bf: balanceBf, rent_due: rentDueTotal, rent_paid: rentPaidFull,
@@ -7059,21 +7094,58 @@ async function buildEnhancedMonthlyReport(month, housePaybill) {
     if (balance < 0) totalAdvance += Math.abs(balance);
   }
 
-  // Add booked future tenancies
+  // Add booked future tenancies. A reservation is NOT a second unit when the
+  // same physical unit already has a tenant record: keep the existing record
+  // and attach the future booking as auditable metadata instead of duplicating
+  // the unit or its financial history.
+  const unitIndex = new Map();
+  for (const u of units) {
+    const key = `${normaliseProperty(u.property_name)}::${unitToken(u.unit_number)}`;
+    if (!unitIndex.has(key)) unitIndex.set(key, u);
+    const byPaybill = `${u.house_paybill_number || ''}::${unitToken(u.unit_number)}`;
+    if (u.house_paybill_number && !unitIndex.has(byPaybill)) unitIndex.set(byPaybill, u);
+  }
   for (const ft of ftRes.rows) {
-    units.push({
-      unit_number: ft.house_paybill || '', tenant_name: ft.prospective_tenant_name || 'BOOKED',
-      telephone: ft.prospective_phone || '', deposit: 0, water: 0, garbage: 0, penalty: 0,
+    const propertyName = ft.property_name || ft.house_name || '';
+    const unitLabel = ft.unit_label || ft.tenant_code || 'BOOKED';
+    const booking = {
+      tenant_name: ft.tenant_name || 'BOOKED',
+      phone: ft.phone_number || '',
+      allocated_month: ft.allocated_month || '',
+      status: ft.status || 'RESERVED',
+    };
+    const existing = unitIndex.get(`${normaliseProperty(propertyName)}::${unitToken(unitLabel)}`)
+      || (ft.house_paybill ? unitIndex.get(`${ft.house_paybill}::${unitToken(unitLabel)}`) : null);
+    if (existing) {
+      existing.future_booking = booking;
+      continue;
+    }
+    const unit = {
+      unit_number: unitLabel,
+      property_name: propertyName,
+      house_paybill_number: ft.house_paybill || '',
+      tenant_name: booking.tenant_name,
+      telephone: booking.phone,
+      deposit: 0, water: 0, garbage: 0, penalty: 0,
       monthly_rent: 0, balance_bf: 0, rent_due: 0, rent_paid: 0,
       receipt_no: '', transaction_ref: '', payment_date: '', balance: 0,
       status: 'BOOKED', payment_mode: '', prior_credit: 0, payment_count: 0, payments: [],
-    });
+      future_booking: booking,
+    };
+    units.push(unit);
+    unitIndex.set(`${normaliseProperty(propertyName)}::${unitToken(unitLabel)}`, unit);
+    if (ft.house_paybill) unitIndex.set(`${ft.house_paybill}::${unitToken(unitLabel)}`, unit);
     statusCounts.BOOKED = (statusCounts.BOOKED || 0) + 1;
   }
 
+  // One authoritative natural order for every report surface. Sorting complete
+  // records keeps each tenant, receipt and balance attached to its own unit.
+  units = sortUnitRecords(units);
+
   // Work / maintenance summary
   const workSummary = mcRes.rows.map(mc => ({
-    wo_number: mc.wo_number, unit: mc.unit_code, tenant: mc.tenant_name,
+    wo_number: mc.wo_number, unit: mc.unit_code,
+    property_name: mc.wo_property || '', tenant: mc.tenant_name,
     problem: mc.problem, work_done: mc.repair_description,
     material_cost: Number(mc.material_cost || 0), labour_cost: Number(mc.labour_cost || 0),
     total_cost: Number(mc.total_cost || 0), responsible_party: mc.responsible_party || 'Pending',
@@ -7085,7 +7157,7 @@ async function buildEnhancedMonthlyReport(month, housePaybill) {
   // Invoices issued
   const invoicesIssued = invRes.rows.map(inv => ({
     invoice_number: inv.invoice_number, invoice_type: inv.invoice_type,
-    property: inv.property_name, unit: inv.unit_label,
+    property: inv.property_name, property_name: inv.property_name || '', unit: inv.unit_label,
     description: inv.invoice_type === 'exit' ? `Exit Invoice - ${inv.invoice_number}` :
       inv.invoice_type === 'rent' ? `Rent Invoice - ${inv.tenant_name || ''}` :
       inv.invoice_type === 'maintenance' ? `Maintenance Invoice - ${inv.invoice_number}` :
@@ -7099,8 +7171,15 @@ async function buildEnhancedMonthlyReport(month, housePaybill) {
     outstanding: 0,
   }));
 
+  // Work orders and invoices follow the same unit sequence as the main table;
+  // every amount and historical detail stays attached to its original record.
+  sortUnitRecords(workSummary, { property: (r) => r.property_name, label: (r) => r.unit })
+    .forEach((row, i) => { workSummary[i] = row; });
+  sortUnitRecords(invoicesIssued, { property: (r) => r.property_name, label: (r) => r.unit })
+    .forEach((row, i) => { invoicesIssued[i] = row; });
+
   // Monthly summary
-  const totalUnits = tenantRes.rows.length + ftRes.rows.length;
+  const totalUnits = units.length;
   const totalMaintenanceCost = workSummary.reduce((s, w) => s + w.total_cost, 0);
   const totalTenantRecoveries = workSummary.filter(w => w.responsible_party === 'Tenant').reduce((s, w) => s + w.total_cost, 0);
   const totalMgmtCost = workSummary.filter(w => w.responsible_party !== 'Tenant').reduce((s, w) => s + w.total_cost, 0);
@@ -7112,12 +7191,19 @@ async function buildEnhancedMonthlyReport(month, housePaybill) {
   const totalPenaltiesPaid = penRes.rows.filter(p => p.status === 'Paid').reduce((s, p) => s + Number(p.amount || 0), 0);
 
   let configuredUnits = null;
-  if (housePaybill) {
-    try {
-      const hh = (await query(`SELECT total_units FROM houses WHERE paybill_number = $1`, [housePaybill])).rows[0];
-      configuredUnits = hh ? Number(hh.total_units || 0) : null;
-    } catch (_) {}
-  }
+  const configuredByProperty = {};
+  try {
+    const cfgQ = housePaybill
+      ? `SELECT house_name, total_units FROM houses WHERE paybill_number = $1`
+      : `SELECT house_name, total_units FROM houses`;
+    const cfgRes = await query(cfgQ, housePaybill ? [housePaybill] : undefined);
+    for (const h of cfgRes.rows) {
+      configuredByProperty[normaliseProperty(h.house_name)] = Number(h.total_units || 0);
+    }
+    if (housePaybill) {
+      configuredUnits = cfgRes.rows[0] ? Number(cfgRes.rows[0].total_units || 0) : null;
+    }
+  } catch (_) {}
   const summary = {
     total_units: totalUnits, occupied_units: statusCounts.CLEARED + statusCounts.PARTIALLY_PAID + statusCounts.UNPAID + statusCounts.OVERPAYMENT,
     configured_units: configuredUnits,
@@ -7157,11 +7243,16 @@ async function buildEnhancedMonthlyReport(month, housePaybill) {
   const cbRes = await query(cbQ, cbParams);
   summary.total_credit_balance = Number(cbRes.rows[0]?.total || 0);
 
+  // Read-only sequence audit: gaps, duplicates and label variants are surfaced
+  // for verification. No unit is created, renamed or removed by this report.
+  const unitSequenceAudit = auditUnitSequence(units, configuredByProperty);
+
   return {
     period: month,
     property_filter: housePaybill || null,
     property_name: housePaybill ? (await getHouse(housePaybill))?.house_name || null : null,
     units,
+    unit_sequence_audit: unitSequenceAudit,
     work_summary: workSummary,
     invoices_issued: invoicesIssued,
     summary,
@@ -11065,7 +11156,12 @@ async function getCommissionReport(month, housePaybill = null) {
       commission,
       landlord_payout: round2(r.collected - commission),
     };
-  }).sort((a, b) => String(a.property_name).localeCompare(String(b.property_name)));
+  });
+  // Properties follow the same natural/canonical order as every report sheet.
+  sortUnitRecords(rows, {
+    propertyOf: (r) => r.property_name,
+    unitOf: () => '',
+  }).forEach((row, i) => { rows[i] = row; });
   const totals = rows.reduce((s, r) => ({
     collected: s.collected + r.collected,
     deposit: s.deposit + r.deposit,
@@ -11161,10 +11257,11 @@ async function buildWaterBillReport({ house_paybill, billing_month, unit = null 
     const key = String(t.unit_label || t.tenant_code || '').toUpperCase();
     if (key) tenantByUnit[key] = t;
   }
-  const unitKeys = [...new Set([
-    ...Object.keys(tenantByUnit),
-    ...Object.keys(latestByUnit),
-  ])].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+  const unitKeys = sortUnitRecords(
+    [...new Set([...Object.keys(tenantByUnit), ...Object.keys(latestByUnit)])]
+      .map((key) => ({ unit: key })),
+    { property: house.house_name || '', label: (r) => r.unit }
+  ).map((r) => r.unit);
   const wanted = unit ? String(unit).toUpperCase() : null;
 
   const round2 = (n) => Math.round(Number(n || 0) * 100) / 100;

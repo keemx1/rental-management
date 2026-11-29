@@ -22,6 +22,7 @@ const jwt = require('jsonwebtoken');
 const ExcelJS = require('exceljs');
 const store = require('../backend/storage/store');
 const { query } = require('../backend/config/database');
+const { validateEnhancedReportSync } = require('../backend/services/reportSync');
 
 const HOUSE_A = '999979';
 const HOUSE_B = '999980';
@@ -346,6 +347,34 @@ async function main() {
   const mainA = wbA.getWorksheet('Enhanced Monthly Report');
   check(!!execA && !!mainA, `2.2 Executive Summary + Enhanced sheets present (${wbA.worksheets.length} sheets total)`);
   check(wbA.worksheets.length >= 10, `2.3 all landlord detail sheets present (${wbA.worksheets.length})`);
+
+  // Sorting and cross-sheet agreement are part of report acceptance: every
+  // worksheet must be built from the same ordered, reconciled unit records.
+  const syncA = validateEnhancedReportSync(repA, wbA);
+  check(syncA.ok, `2.3a full 12-sheet synchronisation gate passes for house A (${syncA.checks.length} checks)`, syncA.failures);
+  if (mainA) {
+    const orderedUnits = (repA.units || []).map((u) => String(u.unit_number || '').trim());
+    const mainOrder = [];
+    for (let n = 7; n <= mainA.rowCount; n++) {
+      const label = String(mainA.getRow(n).getCell(1).value || '').trim();
+      if (!label || label === 'TOTALS') break;
+      mainOrder.push(label);
+    }
+    check(JSON.stringify(mainOrder) === JSON.stringify(orderedUnits),
+      `2.3b main sheet row order matches the canonical report order (${mainOrder.join(',')})`);
+    const perfA = wbA.getWorksheet('2 Rent Performance');
+    const perfOrder = [];
+    for (let n = 7; perfA && n <= perfA.rowCount; n++) {
+      const label = String(perfA.getRow(n).getCell(1).value || '').trim();
+      if (!label || label === 'TOTALS') break;
+      perfOrder.push(label);
+    }
+    const occupiedOrder = (repA.units || [])
+      .filter((u) => u.status !== 'VACANT' && u.status !== 'BOOKED')
+      .map((u) => String(u.unit_number || '').trim());
+    check(JSON.stringify(perfOrder) === JSON.stringify(occupiedOrder),
+      `2.3c Rent Performance uses the same ordered occupied list (${perfOrder.join(',')})`);
+  }
 
   if (execA) {
     check(Number(kpiValue(execA, 'Total units (records)')) === 5,

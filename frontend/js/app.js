@@ -13,7 +13,7 @@ import { stagePhoto, stagedMediaFor, markMediaSynced } from './offline-media.js'
 import { detectWaterAnomaly } from './water-anomaly.js';
 import { prepareAgreementFiles } from './agreement-scan.js';
 
- const GEHM_VERSION = 'v115';
+ const GEHM_VERSION = 'v116';
 try { console.log(`[GEHM] app ${GEHM_VERSION} loaded`); } catch (_) {}
 try {
   const vEl = document.getElementById('gehm-version');
@@ -13653,6 +13653,17 @@ async function loadEnhancedReport(month) {
     const unitTbody = document.getElementById('er-unit-tbody');
     const unitTfoot = document.getElementById('er-unit-tfoot');
     const units = report.units || [];
+    const seqEl = document.getElementById('er-sequence-audit');
+    if (seqEl) {
+      const issues = (report.unit_sequence_audit && report.unit_sequence_audit.issues) || [];
+      if (issues.length) {
+        seqEl.classList.remove('hidden');
+        seqEl.innerHTML = issues.map((i) => `<div>&#9888; ${escapeHtml(i.type)}: ${escapeHtml(i.property || '')} / ${escapeHtml(i.unit || '')} &mdash; ${escapeHtml(i.reason || '')}</div>`).join('');
+      } else {
+        seqEl.classList.add('hidden');
+        seqEl.innerHTML = '';
+      }
+    }
     unitTbody.innerHTML = units.length ? units.map(u => {
       const statusClass = u.status === 'CLEARED' ? 'text-green-400' : u.status === 'PARTIALLY PAID' ? 'text-amber-400' : u.status === 'UNPAID' ? 'text-red-400' : u.status === 'OVERPAYMENT' ? 'text-blue-400' : 'text-slate-500';
       const rowBg = u.status === 'VACANT' || u.status === 'BOOKED' ? 'opacity-50' : '';

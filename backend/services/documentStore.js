@@ -1568,10 +1568,20 @@ function buildEnhancedMonthlyReportHtml(data, f, meta = {}) {
   // Unit-record vs configured-units mismatch (single-property runs only) —
   // surfaces instead of silently showing inconsistent occupancy.
   const s = data.summary || {};
-  let integrityNote = '';
+  const integrityNotes = [];
   if (s.configured_units != null && Number(s.configured_units) !== Number(s.total_units || 0)) {
-    integrityNote = `<div class="integrity-note">&#9888; Unit records vs configured: ${Number(s.total_units || 0)} records vs ${Number(s.configured_units)} configured units &mdash; investigate (see Unit Integrity Audit).</div>`;
+    integrityNotes.push(`&#9888; Unit records vs configured: ${Number(s.total_units || 0)} records vs ${Number(s.configured_units)} configured units &mdash; investigate (see Unit Integrity Audit).`);
   }
+  const sequenceIssues = (data.unit_sequence_audit && data.unit_sequence_audit.issues) || [];
+  for (const issue of sequenceIssues.slice(0, 12)) {
+    integrityNotes.push(`&#9888; ${esc(issue.type)}: ${esc(issue.property)} / ${esc(issue.unit)} &mdash; ${esc(issue.reason)}`);
+  }
+  if (sequenceIssues.length > 12) {
+    integrityNotes.push(`&#9888; ${sequenceIssues.length - 12} further unit-sequence verification flags are available in the report data.`);
+  }
+  const integrityNote = integrityNotes.length
+    ? `<div class="integrity-note">${integrityNotes.join('<br>')}</div>`
+    : '';
 
   const generated = new Date(data.generated_at || Date.now());
   const generatedDate = `${String(generated.getDate()).padStart(2, '0')} ${generated.toLocaleString('en-US', { month: 'long' })} ${generated.getFullYear()}`;
