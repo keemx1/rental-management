@@ -117,9 +117,23 @@ function deriveFigures(data, pack) {
   const occupied = units.filter((u) => u.status !== 'VACANT' && u.status !== 'BOOKED');
   const rentExpected = occupied.reduce((sum, u) => sum + Number(u.monthly_rent || 0), 0);
   const c = (pack.collections && pack.collections.totals) || {};
-  const rentCollected = Number(c.rent || 0) + Number(c.arrears || 0);
-  const waterBilled = Number((pack.waterTotals && pack.waterTotals.total_water_charges) || 0);
-  const waterCollected = Number(c.water || 0);
+  // Report-derived figures are authoritative for the Enhanced Monthly Report:
+  // they use the same signed Balance B/F, garbage slot and qualifying payments
+  // as the unit table, so every dashboard total reconciles to that table.
+  const rentsDue = occupied.reduce((sum, u) => sum + Number(u.rent_due || 0), 0);
+  const rentCollected = s.total_rent_paid != null
+    ? Number(s.total_rent_paid || 0)
+    : Number(c.rent || 0) + Number(c.arrears || 0);
+  const waterBilled = s.total_water_charges != null
+    ? Number(s.total_water_charges || 0)
+    : Number((pack.waterTotals && pack.waterTotals.total_water_charges) || 0);
+  const waterCollected = s.total_water_collected != null
+    ? Number(s.total_water_collected || 0) : Number(c.water || 0);
+  const garbageBilled = Number(s.total_garbage_charges || 0);
+  const garbageCollected = Number(s.total_garbage_collected || 0);
+  const penaltyBilled = Number(s.total_penalty_charges || s.total_penalties || 0);
+  const penaltyCollected = Number(s.total_penalty_collected || 0);
+  const totalCharges = Number(s.total_monthly_charges || rentsDue || 0);
   const gross = Number(c.collected || 0);
   const commissionRows = ((pack.commission && pack.commission.rows) || []);
   const commissionTotal = ((pack.commission && pack.commission.totals) || {}).commission || 0;
@@ -128,12 +142,17 @@ function deriveFigures(data, pack) {
   const otherExpenses = Number((pack.otherExpenses && pack.otherExpenses.total) || 0);
   const net = gross - commissionTotal - woExpenses - otherExpenses;
   return {
-    rentExpected, rentCollected,
+    rentExpected, rentsDue, rentCollected,
     outstanding: Number(s.total_outstanding || 0),
     waterBilled, waterCollected,
+    garbageBilled, garbageCollected, penaltyBilled, penaltyCollected, totalCharges,
+    openingArrears: Number(s.total_opening_arrears || 0),
+    openingAdvance: Number(s.total_opening_advance || 0),
     gross, commissionTotal, commissionBase, woExpenses, otherExpenses, net,
-    rentCollection: pct(rentCollected, rentExpected),
+    rentCollection: pct(rentCollected, rentsDue || rentExpected),
     waterCollection: pct(waterCollected, waterBilled),
+    garbageCollection: pct(garbageCollected, garbageBilled),
+    penaltyCollection: pct(penaltyCollected, penaltyBilled),
     occupancy: pct(s.occupied_units, s.total_units),
     vacancy: pct(s.vacant_units, s.total_units),
     blendedRate: pct(commissionTotal, commissionBase),
@@ -169,16 +188,25 @@ function buildExecutiveSummarySheet(workbook, data, pack, monthLabel, propLabel)
     kpiRow(ws, '⚠ Configured units vs records', `${f.configuredUnits} configured vs ${f.totalUnits} unit records — investigate (see Unit Integrity Audit)`, { bold: true });
   }
   ws.addRow([]);
-  sectionTitle(ws, lastCol, 'RENT PERFORMANCE', DARK_BLUE);
+  sectionTitle(ws, lastCol, 'MONTHLY CHARGES & COLLECTIONS', DARK_BLUE);
+  kpiRow(ws, 'Total monthly charges (Rent Due)', f.totalCharges, { numFmt: '#,##0', bold: true });
   kpiRow(ws, 'Total rent expected', f.rentExpected, { numFmt: '#,##0' });
   kpiRow(ws, 'Total rent collected', f.rentCollected, { numFmt: '#,##0' });
-  kpiRow(ws, 'Outstanding rent / arrears', f.outstanding, { numFmt: '#,##0' });
   kpiRow(ws, 'Rent collection %', f.rentCollection, { numFmt: '0.0%', bold: true });
+  kpiRow(ws, 'Opening arrears B/F (+)', f.openingArrears, { numFmt: '#,##0' });
+  kpiRow(ws, 'Opening advance B/F (−)', -f.openingAdvance, { numFmt: '#,##0' });
+  kpiRow(ws, 'Outstanding tenant balances', f.outstanding, { numFmt: '#,##0' });
   ws.addRow([]);
-  sectionTitle(ws, lastCol, 'WATER PERFORMANCE', DARK_BLUE);
+  sectionTitle(ws, lastCol, 'WATER / GARBAGE / PENALTIES', DARK_BLUE);
   kpiRow(ws, 'Total water billed', f.waterBilled, { numFmt: '#,##0' });
   kpiRow(ws, 'Total water collected', f.waterCollected, { numFmt: '#,##0' });
   kpiRow(ws, 'Water collection %', f.waterCollection, { numFmt: '0.0%', bold: true });
+  kpiRow(ws, 'Total garbage billed', f.garbageBilled, { numFmt: '#,##0' });
+  kpiRow(ws, 'Total garbage collected', f.garbageCollected, { numFmt: '#,##0' });
+  kpiRow(ws, 'Garbage collection %', f.garbageCollection, { numFmt: '0.0%' });
+  kpiRow(ws, 'Total penalties billed', f.penaltyBilled, { numFmt: '#,##0' });
+  kpiRow(ws, 'Total penalties collected', f.penaltyCollected, { numFmt: '#,##0' });
+  kpiRow(ws, 'Penalty collection %', f.penaltyCollection, { numFmt: '0.0%' });
   ws.addRow([]);
   sectionTitle(ws, lastCol, 'EXPENSES & COMMISSION', DARK_BLUE);
   kpiRow(ws, 'Work order / maintenance expenses', f.woExpenses, { numFmt: '#,##0' });
@@ -209,26 +237,26 @@ function buildRentPerformanceSheet(workbook, data, pack) {
   const lastCol = 'H';
   ws.columns = [{ width: 12 }, { width: 24 }, { width: 18 }, { width: 18 }, { width: 18 }, { width: 14 }, { width: 16 }, { width: 16 }];
   prepareSheet(workbook, ws, lastCol, 'RENT & PAYMENT PERFORMANCE', `Share of expected rent actually collected per unit. Collection % = collected ÷ expected × 100.`);
-  const hr = headerRow(ws, ['Unit', 'Tenant', 'Status', 'Expected (KES)', 'Collected (KES)', 'Outstanding (KES)', 'Collection %', 'Payments'], BLUE);
-  const byTenant = ((pack.collections && pack.collections.byTenant) || {});
+  const hr = headerRow(ws, ['Unit', 'Tenant', 'Status', 'Rent Due (KES)', 'Collected (KES)', 'Outstanding (KES)', 'Collection %', 'Payments'], BLUE);
   const occupied = (data.units || []).filter((u) => u.status !== 'VACANT' && u.status !== 'BOOKED');
   for (const u of occupied) {
-    const code = u.tenant_code || '';
-    const agg = (code && byTenant[code]) || { rent: 0, arrears: 0, count: 0 };
-    const expected = Number(u.monthly_rent || 0);
-    const collected = Number(agg.rent || 0) + Number(agg.arrears || 0);
-    const outstanding = Math.max(0, expected - collected);
+    // Same figures as the Enhanced Monthly Report unit row — no parallel
+    // calculation that can drift from the signed B/F or qualifying payments.
+    const expected = Number(u.rent_due || 0);
+    const collected = Number(u.rent_paid || 0);
+    const outstanding = Math.max(0, Number(u.balance || 0));
+    const count = Number(u.payment_count || 0);
     const r = ws.addRow([
       u.unit_number, u.tenant_name, u.status,
       expected || null, collected || null, outstanding || null,
-      expected > 0 ? collected / expected : 0, agg.count || null,
+      expected > 0 ? collected / expected : 0, count || null,
     ]);
     r.eachCell((c) => { c.font = { size: 9 }; });
     for (const ci of [4, 5, 6]) r.getCell(ci).numFmt = '#,##0';
     r.getCell(7).numFmt = '0.0%';
     if (u.status === 'UNPAID') r.getCell(3).font = { bold: true, color: { argb: RED }, size: 9 };
   }
-  const t = ws.addRow(['TOTALS', '', '', f.rentExpected, f.rentCollected, Math.max(0, f.rentExpected - f.rentCollected), f.rentCollection, '']);
+  const t = ws.addRow(['TOTALS', '', '', f.rentsDue, f.rentCollected, f.outstanding, f.rentCollection, '']);
   t.font = { bold: true, size: 9 };
   for (const ci of [4, 5, 6]) t.getCell(ci).numFmt = '#,##0';
   t.getCell(7).numFmt = '0.0%';
@@ -482,6 +510,12 @@ function buildReconciliationSheet(workbook, data, pack, f, monthLabel, propLabel
     return r;
   };
   line('Gross collections (all payments received)', f.gross, { bold: true, note: 'Approved payments, billing period' });
+  line('Monthly charges billed (Rent Due total)', f.totalCharges, { note: 'Rent + water + garbage + penalties + signed B/F' });
+  line('Qualifying rent collections', f.rentCollected, { note: 'Consolidated Rent Paid on the main report' });
+  line('Water billed / collected', `${f.waterBilled} / ${f.waterCollected}`, { numFmt: false, note: 'Water invoices for the tenant and billing month' });
+  line('Garbage billed / collected', `${f.garbageBilled} / ${f.garbageCollected}`, { numFmt: false, note: 'Existing Garbage slot only' });
+  line('Penalties billed / collected', `${f.penaltyBilled} / ${f.penaltyCollected}`, { numFmt: false, note: 'Recorded penalty invoices' });
+  line('Outstanding tenant balances', f.outstanding, { note: 'Rent Due − qualifying payments' });
   const rateNote = f.commissionRows.length > 1
     ? `blended ${(f.blendedRate * 100).toFixed(1)}% across ${f.commissionRows.length} houses (see Commission sheet)`
     : `rate ${(f.blendedRate * 100).toFixed(1)}% × commissionable rent`;

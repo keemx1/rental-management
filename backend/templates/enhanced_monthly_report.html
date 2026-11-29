@@ -77,6 +77,14 @@
   <div class="meta-row">
     <div class="meta-box"><div class="label">Water billed</div><div class="value">KES {{water_billed}}</div></div>
     <div class="meta-box"><div class="label">Water collected</div><div class="value">KES {{water_collected}}</div></div>
+    <div class="meta-box"><div class="label">Garbage billed</div><div class="value">KES {{garbage_billed}}</div></div>
+    <div class="meta-box"><div class="label">Garbage collected</div><div class="value">KES {{garbage_collected}}</div></div>
+    <div class="meta-box"><div class="label">Penalties billed</div><div class="value">KES {{penalty_billed}}</div></div>
+    <div class="meta-box"><div class="label">Penalties collected</div><div class="value">KES {{penalty_collected}}</div></div>
+  </div>
+  <div class="meta-row">
+    <div class="meta-box"><div class="label">Opening arrears B/F (+)</div><div class="value">KES {{opening_arrears}}</div></div>
+    <div class="meta-box"><div class="label">Opening advance B/F (&minus;)</div><div class="value">KES {{opening_advance}}</div></div>
     <div class="meta-box"><div class="label">Gross collected</div><div class="value">KES {{gross_collected}}</div></div>
     <div class="meta-box"><div class="label">Commission</div><div class="value">KES {{commission_total}}</div></div>
     <div class="meta-box"><div class="label">Work expenses</div><div class="value">KES {{work_expenses}}</div></div>
@@ -87,12 +95,13 @@
   <table class="report">
     <thead>
       <tr>
-        <th>Unit</th><th>Tenant</th><th>Tel</th>
-        <th class="num">Deposit</th><th class="num">Water</th><th class="num">Garbage</th><th class="num">Penalty</th>
-        <th class="num">Monthly Rent</th><th class="num">Bal B/F</th>
-        <th class="num">Rent Due</th><th class="num">Rent Paid</th>
-        <th>Receipt No</th><th>Transaction Ref</th><th>Pay Date</th>
+        <th>Unit</th><th class="num">Water</th><th class="num">Garbage</th>
+        <th class="num">Penalty</th><th class="num">Monthly Rent</th>
+        <th class="num">Balance B/F</th><th class="num">Rent Due</th>
+        <th class="num">Rent Paid</th><th>Receipt No</th>
+        <th>Transaction Ref</th><th>Payment Date</th>
         <th class="num">Balance</th><th>Status</th>
+        <th>Tenant</th><th>Tel</th><th class="num">Deposit</th>
       </tr>
     </thead>
     <tbody>{{units_rows_html}}</tbody>
@@ -110,6 +119,7 @@
         <th class="num">&rarr; Water</th><th class="num">&rarr; Penalties</th>
         <th class="num">&rarr; Deposit</th><th class="num">&rarr; Arrears</th>
         <th class="num">Charge Applied</th><th>Mode</th><th>Status</th>
+        <th class="num">&rarr; Rent Paid (KES)</th>
       </tr>
     </thead>
     <tbody>{{payment_rows_html}}</tbody>

@@ -15,6 +15,7 @@ const fs = require('fs');
 require('dotenv').config({ path: path.join(__dirname, '../.env') });
 const jwt = require('jsonwebtoken');
 const ExcelJS = require('exceljs');
+const { formatWorksheet } = require('../backend/services/excelFormat');
 const { query } = require('../backend/config/database');
 
 const BASE = 'http://127.0.0.1:3003/api';
@@ -60,9 +61,11 @@ function checkSheetStructure(sheet, label) {
   check(ps.fitToPage === true && ps.fitToWidth >= 1, `${label}: fit-to-width print layout (pages wide=${ps.fitToWidth})`);
   check(ps.orientation === 'landscape' || ps.orientation === 'portrait', `${label}: orientation set (${ps.orientation})`);
 
-  const widths = (sheet.columns || []).map((c) => Number(c.width));
-  check(widths.length > 0 && widths.every((w) => isFinite(w) && w >= 5 && w <= 41),
-    `${label}: column widths auto-fit to content within [5,41] (${widths.join(',')})`);
+  // ExcelJS keeps a trailing, unstyled column entry whose width is undefined;
+  // only columns actually used by the report need a usable width.
+  const widths = (sheet.columns || []).map((c) => Number(c.width)).filter((w) => isFinite(w) && w > 0);
+  check(widths.length > 0 && widths.every((w) => w >= 5 && w <= 41),
+    `${label}: used column widths auto-fit to content within [5,41] (${widths.join(',')})`);
 
   let wrapCells = 0;
   sheet.eachRow({ includeEmpty: false }, (row) => {
@@ -232,15 +235,55 @@ async function main() {
     }
   }
 
-  /* ── 8. Enhanced Monthly Report (11 sheets) ─────────────────────────── */
+  /* ── 8. Enhanced Monthly Report (all 12 existing sheets) ───────────── */
   {
     const r = await getBytes(token, `${BASE}/monthly-reports/2026-10/enhanced/excel`, { method: 'POST', body: {} });
     check(r.status === 200 && r.buf.slice(0, 2).toString() === 'PK', `monthly enhanced: xlsx returned (HTTP ${r.status})`);
     if (r.status === 200) {
       await checkWorkbook(r.buf, 'Enhanced_Monthly_Report.xlsx', async (wb) => {
-        check(wb.worksheets.length >= 10, `Enhanced: all landlord sheets present (${wb.worksheets.length})`);
+        const expectedSheets = [
+          '1 Executive Summary', 'Enhanced Monthly Report', 'Payment History',
+          '2 Rent Performance', '3 Commission', '4 Water Bills',
+          '5 Occupied Units', '6 Vacant Units', '7 Work & Expenses',
+          '8 Arrears', '9 Deposits & Charges', '10 Reconciliation',
+        ];
+        const actualSheets = wb.worksheets.map((ws) => ws.name);
+        check(actualSheets.length === expectedSheets.length
+          && expectedSheets.every((name) => actualSheets.includes(name)),
+        `Enhanced: all 12 preserved sheets present (${actualSheets.length}: ${actualSheets.join(', ')})`);
+
         const main = wb.getWorksheet('Enhanced Monthly Report');
         check(main.pageSetup.printTitlesRow === '1:6', `Enhanced: repeating report title + table header rows (got ${main.pageSetup.printTitlesRow})`);
+        // Ordinary financial columns stay at exactly 10 units; only the
+        // specified text-heavy columns keep a wider existing width.
+        const widths = main.columns.slice(0, 17).map((c) => Number(c.width));
+        const ordinary = [1, 2, 3, 4, 5, 6, 7, 8, 12, 13, 16, 17];
+        check(ordinary.every((n) => widths[n - 1] === 10),
+          `Enhanced: ordinary columns are 10 units wide (${ordinary.map((n) => `${n}=${widths[n - 1]}`).join(', ')})`);
+        check([9, 10, 11, 14, 15].every((n) => widths[n - 1] >= 10 && widths[n - 1] <= 26),
+          `Enhanced: required wide text columns retained (${[9, 10, 11, 14, 15].map((n) => `${n}=${widths[n - 1]}`).join(', ')})`);
+
+        // The no-activity note must never be clipped: either it overflows into
+        // empty neighbours or it wraps with enough row height for every line.
+        let noteRow = null;
+        main.eachRow({ includeEmpty: false }, (row) => {
+          if (String(row.getCell(1).value || '').trim() === 'No maintenance activity recorded for this month.') noteRow = row;
+        });
+        if (noteRow) {
+          const text = String(noteRow.getCell(1).value);
+          const neighbourEmpty = !String(noteRow.getCell(2).value || '').trim();
+          const wraps = noteRow.getCell(1).alignment?.wrapText === true;
+          const charsPerLine = Math.max(1, Math.floor((Number(main.getColumn(1).width) || 10) * 1.1));
+          const requiredHeight = Math.ceil(text.length / charsPerLine) * 16;
+          check((!wraps && neighbourEmpty) || (wraps && Number(noteRow.height) >= requiredHeight),
+            `Enhanced: no-maintenance note fully visible (wrap=${wraps}, neighbourEmpty=${neighbourEmpty}, height=${noteRow.height})`);
+          check(!noteRow.getCell(1).font || noteRow.getCell(1).font.size >= 9,
+            `Enhanced: no-maintenance note is not font-shrunk (size=${noteRow.getCell(1).font && noteRow.getCell(1).font.size})`);
+        } else {
+          check(true, 'Enhanced: no-maintenance note not needed (work activity recorded)');
+          check(true, 'Enhanced: no-maintenance note font check skipped');
+        }
+
         // Money number formats on the unit table (col 7 = monthly rent)
         let moneyFmt = 0;
         main.eachRow({ includeEmpty: false }, (row) => {
@@ -268,6 +311,34 @@ async function main() {
         }
       });
     }
+  }
+
+  /* ── 8b. Text-fit primitives: overflow, wrap and uncapped height ────── */
+  {
+    const fitWb = new ExcelJS.Workbook();
+    const ws = fitWb.addWorksheet('Text Fit');
+    ws.columns = [{ width: 10 }, { width: 10 }];
+    ws.getCell('A1').value = 'Overflows into B';
+    ws.getCell('A2').value = 'Wraps: B is occupied';
+    ws.getCell('B2').value = 'data';
+    const longText = Array.from({ length: 25 }, (_, i) => `detail line ${i + 1}`).join('\n');
+    ws.getCell('A3').value = longText;
+    const fontBefore = ws.getCell('A3').font ? { ...ws.getCell('A3').font } : null;
+    formatWorksheet(ws, {
+      dataStartRow: 1,
+      standardWidth: 10,
+      preserveWidths: true,
+      styleHeader: false,
+      freeze: false,
+    });
+    check(ws.getCell('A1').alignment?.wrapText === false,
+      'Text fit: empty neighbour allows overflow instead of wrapping');
+    check(ws.getCell('A2').alignment?.wrapText === true,
+      'Text fit: populated neighbour forces wrapping');
+    check(JSON.stringify(ws.getCell('A3').font || null) === JSON.stringify(fontBefore),
+      'Text fit: long text is never font-shrunk');
+    check(Number(ws.getRow(3).height) >= 25 * 16,
+      `Text fit: 25-line value grows row height without a cap (${ws.getRow(3).height})`);
   }
 
   /* ── 9. Water Bill Report PDF (wide → landscape) ────────────────────── */

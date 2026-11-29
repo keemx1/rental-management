@@ -43,6 +43,9 @@ function formatWorksheet(ws, opts = {}) {
     moneyCols = null,
     styleHeader = true,
     freeze = true,
+    standardWidth = null,
+    wideColumns = null,
+    preserveWidths = false,
   } = opts;
 
   // 1. Header styling FIRST so the row-height pass below can grow the row
@@ -57,8 +60,13 @@ function formatWorksheet(ws, opts = {}) {
     }
   }
 
-  // 2. Auto-fit column widths based on content (skips merged banner/title cells)
-  autoFitColumns(ws, { minColWidth, maxColWidth, dataStartRow });
+  // 2. Standardise ordinary columns to 10 units, then (unless widths are being
+  //    preserved) auto-fit only columns that were not explicitly set. Wide text
+  //    columns are retained so tenant names, references and notes stay readable.
+  if (standardWidth != null) {
+    standardizeColumnWidths(ws, { standardWidth, wideColumns, dataStartRow });
+  }
+  autoFitColumns(ws, { minColWidth, maxColWidth, dataStartRow, preserveWidths });
 
   // 3. Apply text wrapping and auto row height to all data cells
   const startRow = dataStartRow || 1;
@@ -67,31 +75,14 @@ function formatWorksheet(ws, opts = {}) {
     if (!row || !row.values || row.values.length === 0) continue;
 
     row.eachCell({ includeEmpty: false }, (cell, colNum) => {
-      // Enable text wrapping
-      if (wrapText) {
-        cell.alignment = {
-          ...cell.alignment,
-          wrapText: true,
-          vertical: cell.alignment?.vertical || 'top',
-        };
-      }
+      // Overflow into an empty neighbour; wrap only when the next cell holds
+      // data (or the value already contains explicit line breaks). Never shrink
+      // the font to make a long note fit — the row grows instead.
+      if (wrapText && !cell.isMerged) applyTextFit(row, cell, colNum);
 
       // Explicit money columns: readable financial number format
       if (moneyCols && moneyCols.includes(colNum) && typeof cell.value === 'number' && !cell.numFmt) {
         cell.numFmt = '#,##0.##';
-      }
-
-      // Scale font for long text in narrow columns
-      const col = ws.getColumn(colNum);
-      const colWidth = col.width || 10;
-      const cellText = cell.value == null ? '' : String(cell.value);
-      if (cellText.length > colWidth * 1.5 && cellText.length > 30) {
-        const scaleFactor = Math.max(0.7, (colWidth * 1.5) / cellText.length);
-        const currentSize = cell.font?.size || defaultFontSize;
-        cell.font = {
-          ...cell.font,
-          size: Math.max(8, Math.round(currentSize * scaleFactor)),
-        };
       }
     });
 
@@ -138,6 +129,66 @@ function formatWorksheet(ws, opts = {}) {
   }
 }
 
+function cellRawText(value) {
+  if (value == null) return '';
+  if (typeof value === 'object') {
+    if (value.text != null) return String(value.text);
+    if (value.result != null) return String(value.result);
+    return '';
+  }
+  return String(value);
+}
+
+/**
+ * Standardise report columns: ordinary columns are exactly 10 units wide;
+ * only text-heavy columns (tenant names, receipt/reference lists, notes and
+ * descriptions) keep a wider width. This avoids oversized financial columns.
+ */
+function standardizeColumnWidths(ws, opts = {}) {
+  const { standardWidth = 10, wideColumns = null, dataStartRow = null } = opts;
+  const wide = new Set(wideColumns || []);
+
+  if (!wideColumns) {
+    // Heuristic fallback for landlord sheets that do not pass explicit wide
+    // columns: headings containing these words are text, not money.
+    const headerRowNum = Math.max(1, (dataStartRow || 2) - 1);
+    const headerRow = ws.getRow(headerRowNum);
+    headerRow.eachCell({ includeEmpty: false }, (cell, colNum) => {
+      const h = cellRawText(cell.value).toLowerCase();
+      if (/name|receipt|reference|description|notes|problem|work done|responsible|property|tenant|telephone|phone|period|status|party|invoice no|wo no/.test(h)) {
+        wide.add(colNum);
+      }
+    });
+  }
+
+  ws.columns.forEach((colDef, colIdx) => {
+    const colNum = colIdx + 1;
+    const current = Number(colDef.width);
+    const width = wide.has(colNum)
+      ? Math.min(26, Math.max(standardWidth, isFinite(current) && current > 0 ? current : 18))
+      : standardWidth;
+    colDef.width = width;
+    ws.getColumn(colNum).width = width;
+  });
+}
+
+/**
+ * Overflow into an empty neighbour; wrap when the neighbour holds data (or the
+ * value already contains explicit line breaks). This keeps long receipts and
+ * notes fully visible without shrinking fonts or widening every column.
+ */
+function applyTextFit(row, cell, colNum) {
+  const text = cellRawText(cell.value);
+  if (!text) return;
+  const nextValue = cellRawText(row.getCell(colNum + 1).value);
+  const wrap = text.includes('\n') || nextValue.trim().length > 0;
+  cell.alignment = {
+    ...cell.alignment,
+    wrapText: wrap,
+    vertical: cell.alignment?.vertical || 'top',
+  };
+}
+
 /**
  * Auto-fit column widths based on cell content.
  * Uses the longest value in each column (up to maxColWidth).
@@ -145,8 +196,11 @@ function formatWorksheet(ws, opts = {}) {
  * merged range, so it must not inflate any single column.
  */
 function autoFitColumns(ws, opts = {}) {
-  const { minColWidth = 8, maxColWidth = 40, dataStartRow = null } = opts;
+  const { minColWidth = 8, maxColWidth = 40, dataStartRow = null, preserveWidths = false } = opts;
   const startRow = dataStartRow || 1;
+
+  // Widths have already been standardised by the caller — never overwrite them.
+  if (preserveWidths) return;
 
   ws.columns.forEach((colDef, colIdx) => {
     const col = ws.getColumn(colIdx + 1);
@@ -184,8 +238,13 @@ function autoFitColumns(ws, opts = {}) {
 function autoRowHeightFn(row, ws) {
   let maxLines = 1;
   row.eachCell({ includeEmpty: false }, (cell, colNum) => {
-    const cellText = cell.value == null ? '' : String(cell.value);
+    const cellText = cellRawText(cell.value);
     if (cellText.length === 0) return;
+
+    // Text that overflows an empty neighbour only needs one line. Merged
+    // headings always wrap across the full merge width.
+    const wrap = cell.isMerged || cell.alignment?.wrapText !== false;
+    if (!wrap) return;
 
     let charsPerLine;
     if (cell.isMerged) {
@@ -203,7 +262,11 @@ function autoRowHeightFn(row, ws) {
       charsPerLine = Math.max(1, Math.floor(colWidth * 1.1));
     }
 
-    const lines = Math.ceil(cellText.length / charsPerLine);
+    // Count explicit line breaks (receipt/reference lists) separately, then
+    // add wrapped lines. No cap: a row grows as tall as its content needs.
+    const lines = cellText.split(/\r?\n/).reduce(
+      (sum, line) => sum + Math.max(1, Math.ceil(line.length / charsPerLine)), 0
+    );
     maxLines = Math.max(maxLines, lines);
   });
   // Readable row height: ~16pt per wrapped line (font-9 text is ~12pt tall;
@@ -324,6 +387,8 @@ function finishSheet(ws, opts = {}) {
     repeatHeaders = true,
     maxColWidth = 40,
     moneyCols = null,
+    standardWidth = 10,
+    wideColumns = null,
   } = opts;
   formatWorksheet(ws, {
     dataStartRow: dataStartRow || headerRowNum || 6,
@@ -333,6 +398,9 @@ function finishSheet(ws, opts = {}) {
     printLandscape: landscape,
     maxColWidth,
     moneyCols,
+    standardWidth,
+    wideColumns,
+    preserveWidths: true,
     repeatHeaderRows: repeatHeaders && headerRowNum ? [headerRowNum] : null,
   });
 }
@@ -348,6 +416,8 @@ module.exports = {
   formatWorksheet,
   finishSheet,
   autoFitColumns,
+  standardizeColumnWidths,
+  applyTextFit,
   applyNumberFormats,
   addReportHeader,
   addSummarySection,

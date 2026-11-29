@@ -35,8 +35,11 @@ async function runRolloverJob({ force = false } = {}) {
     return { skipped: true, reason: 'already_ran_this_month', month, last_rollover_at: at };
   }
 
-  console.log('[Cron] Running monthly rollover...');
-  const result = await store.rolloverMonth();
+  // The cron tick is the authoritative 06:00 execution time. Pass it down so
+  // snapshots, arrears cut-off and last_rollover_at all share one timestamp.
+  const executedAt = new Date();
+  console.log(`[Cron] Running monthly rollover at ${executedAt.toISOString()}...`);
+  const result = await store.rolloverMonth(executedAt);
   if (result.skipped) {
     console.log('[Cron] Rollover skipped — another rollover is already running.');
     return result;
@@ -50,7 +53,11 @@ async function runRolloverJob({ force = false } = {}) {
   } else {
     console.log('[Cron] Rollover complete — no tenants needed rollover.');
   }
-  return { skipped: false, tenants_updated: results.length, details: results };
+  return {
+    skipped: false, tenants_updated: results.length, details: results,
+    executed_at: result.executed_at || executedAt.toISOString(),
+    closing_month: result.closing_month,
+  };
 }
 
 async function runMonthlyInitialReminderJob({ nextRetryLabel } = {}) {

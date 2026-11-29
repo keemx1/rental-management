@@ -337,13 +337,16 @@ router.post('/rollover', async (req, res) => {
         action: 'rollover_run',
         entityType: 'system',
         entityId: result.details && result.details.length ? `month:${result.details[0].new_due_date}` : null,
-        details: { tenants_updated: result.tenants_updated, force },
+        details: { tenants_updated: result.tenants_updated, force, executed_at: result.executed_at, closing_month: result.closing_month },
       });
     } catch (auditErr) {
       console.error('[Reports] rollover audit log failed:', auditErr.message);
     }
 
-    res.json({ success: true, tenants_updated: result.tenants_updated, details: result.details });
+    res.json({
+      success: true, tenants_updated: result.tenants_updated, details: result.details,
+      executed_at: result.executed_at, closing_month: result.closing_month,
+    });
   } catch (err) {
     console.error('[Reports] rollover:', err);
     res.status(500).json({ error: 'Failed to run rollover' });

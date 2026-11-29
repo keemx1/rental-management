@@ -132,14 +132,28 @@ router.post('/:month/enhanced/excel', async (req, res) => {
       pageSetup: { paperSize: 9, orientation: 'landscape', fitToPage: true, fitToWidth: 1, fitToHeight: 0, printTitlesRow: '1:6' },
     });
 
-    const lastCol = 'P';
+    // Column order follows the management specification. Tenant identity and
+    // Deposit columns are retained (after the specified columns) so no existing
+    // data column is lost; Deposit does NOT enter Rent Due.
+    const lastCol = 'Q';
     ws.columns = [
-      { key: 'c1', width: 12 }, { key: 'c2', width: 22 }, { key: 'c3', width: 16 },
-      { key: 'c4', width: 14 }, { key: 'c5', width: 14 }, { key: 'cg', width: 14 },
-      { key: 'c6', width: 14 }, { key: 'c7', width: 16 }, { key: 'c8', width: 16 },
-      { key: 'c9', width: 16 }, { key: 'c10', width: 16 }, { key: 'c11', width: 18 },
-      { key: 'c12', width: 22 }, { key: 'c13', width: 14 }, { key: 'c14', width: 16 },
-      { key: 'c15', width: 16 }, { key: 'c16', width: 16 },
+      { key: 'unit', width: 10 },      // A Unit Number
+      { key: 'water', width: 10 },     // B
+      { key: 'garbage', width: 10 },   // C
+      { key: 'penalty', width: 10 },   // D
+      { key: 'rent', width: 10 },      // E
+      { key: 'bf', width: 10 },        // F
+      { key: 'due', width: 10 },       // G
+      { key: 'paid', width: 10 },      // H
+      { key: 'receipt', width: 20 },   // I
+      { key: 'ref', width: 20 },       // J
+      { key: 'date', width: 12 },      // K
+      { key: 'balance', width: 10 },   // L
+      { key: 'status', width: 14 },    // M
+      { key: 'payments', width: 22 },  // N
+      { key: 'tenant', width: 24 },    // O
+      { key: 'phone', width: 12 },     // P
+      { key: 'deposit', width: 10 },   // Q
     ];
 
     const monthNames = ['January','February','March','April','May','June','July','August','September','October','November','December'];
@@ -178,11 +192,10 @@ router.post('/:month/enhanced/excel', async (req, res) => {
     ws.getRow(5).height = 22;
 
     const hdr = ws.addRow([
-      'Unit No', 'Tenant Name', 'Telephone', 'Deposit (KES)', 'Water (KES)',
-      'Garbage (KES)',
-      'Penalty (KES)', 'Monthly Rent (KES)', 'Balance B/F (KES)', 'Rent Due (KES)',
-      'Rent Paid (KES)', 'Receipt No.', 'Transaction Ref', 'Payment Date',
-      'Balance (KES)', 'Status',
+      'Unit Number', 'Water (KES)', 'Garbage (KES)', 'Penalty (KES)',
+      'Monthly Rent (KES)', 'Balance B/F (KES)', 'Rent Due (KES)', 'Rent Paid (KES)',
+      'Receipt No.', 'Transaction Reference', 'Payment Date', 'Balance (KES)',
+      'Status', 'Payments (expandable details)', 'Tenant Name', 'Telephone', 'Deposit (KES)',
     ]);
     hdr.font = { bold: true, size: 9, color: { argb: 'FFFFFFFF' } };
     hdr.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF2563EB' } };
@@ -194,37 +207,43 @@ router.post('/:month/enhanced/excel', async (req, res) => {
     // property (first data row 7 → last populated row).
     const firstDataRow = 7;
     let lastDataRow = firstDataRow - 1;
+    const mainRowByUnit = new Map();
+    const rentPaidFormulaByRow = new Map();
     for (const u of data.units) {
       const r = ws.addRow([
-        u.unit_number, u.tenant_name, u.telephone,
-        u.deposit || null, u.water || null, u.garbage || null, u.penalty || null,
-        u.monthly_rent || null, u.balance_bf || null, u.rent_due || null,
-        u.rent_paid || null, u.receipt_no, u.transaction_ref,
-        u.payment_date || '', u.balance || null, u.status,
+        u.unit_number,
+        Number(u.water || 0), Number(u.garbage || 0), Number(u.penalty || 0),
+        Number(u.monthly_rent || 0), Number(u.balance_bf || 0),
+        Number(u.rent_due || 0), Number(u.rent_paid || 0),
+        u.receipt_no, u.transaction_ref, u.payment_date || '',
+        Number(u.balance || 0), u.status, '',
+        u.tenant_name, u.telephone || '', Number(u.deposit || 0),
       ]);
       lastDataRow = r.number;
       const n = r.number;
-      // Rent Due = sum of the charge components on this row (D:I): deposit +
-      // water + garbage + penalty + monthly rent + balance B/F (spec 5).
-      r.getCell(10).value = { formula: `SUM(D${n}:I${n})`, result: Number(u.rent_due || 0) };
-      r.getCell(10).numFmt = '#,##0.##';
-      // Rent Paid = the FULL cumulative amount actually received in the month
-      // (SUMIFS over the Payment History Amount column - never reduced by
-      // allocations; spec 3/4: B44 shows 10,000, not 5,000) plus prepayments
-      // credited here (the #44 roll-up). Balance = Rent Due - Rent Paid.
+      mainRowByUnit.set(u.unit_number, n);
+      // Rent Due = Water + Garbage + Penalty + Monthly Rent + signed B/F.
+      // Deposit is preserved in column Q but is deliberately excluded.
+      r.getCell(7).value = { formula: `SUM(B${n}:F${n})`, result: Number(u.rent_due || 0) };
+      r.getCell(7).numFmt = '#,##0.##';
+      // Rent Paid = the qualifying amount shown in the drill-down breakdown
+      // (Payment History column Q), plus genuine prior credits. Never counts
+      // a security deposit as rent.
       const priorCredit = Number(u.prior_credit || 0);
-      r.getCell(11).value = {
-        formula: `SUMIFS('Payment History'!$F:$F,'Payment History'!$A:$A,$A${n})` + (priorCredit > 0 ? `+${priorCredit}` : ''),
-        result: Number(u.rent_paid || 0),
-      };
-      r.getCell(11).numFmt = '#,##0.##';
-      r.getCell(15).value = { formula: `J${n}-K${n}`, result: Number(u.balance || 0) };
-      r.getCell(15).numFmt = '#,##0.##';
+      const paidFormula = `SUMIFS('Payment History'!$Q:$Q,'Payment History'!$A:$A,$A${n})` + (priorCredit > 0 ? `+${priorCredit}` : '');
+      rentPaidFormulaByRow.set(n, paidFormula);
+      r.getCell(8).value = { formula: paidFormula, result: Number(u.rent_paid || 0) };
+      r.getCell(8).numFmt = '#,##0.##';
+      // VALUE() keeps the balance numeric whether Rent Paid is a plain SUMIFS
+      // or the clickable HYPERLINK(SUMIFS(...)) written after the breakdown.
+      r.getCell(12).value = { formula: `G${n}-VALUE(H${n})`, result: Number(u.balance || 0) };
+      r.getCell(12).numFmt = '#,##0.##';
+      r.getCell(17).numFmt = '#,##0.##';
       r.eachCell(c => { c.font = { size: 9 }; c.alignment = { vertical: 'middle' }; });
-      // Receipt/Ref/Date carry ALL of the month's payments (chronological,
-      // matched line-by-line) - wrapped so every entry stays visible.
-      for (const cc of [12, 13, 14]) r.getCell(cc).alignment = { wrapText: true, vertical: 'top' };
-      const sc = r.getCell(16);
+      // Receipt/Reference/Date carry ALL of the month's payments (chronological,
+      // matched line-by-line) — wrapped so every entry stays visible.
+      for (const cc of [9, 10, 11]) r.getCell(cc).alignment = { wrapText: true, vertical: 'top' };
+      const sc = r.getCell(13);
       if (u.status === 'CLEARED') sc.font = { bold: true, color: { argb: 'FF16A34A' }, size: 9 };
       else if (u.status === 'PARTIALLY PAID') sc.font = { bold: true, color: { argb: 'FFF59E0B' }, size: 9 };
       else if (u.status === 'UNPAID') sc.font = { bold: true, color: { argb: 'FFDC2626' }, size: 9 };
@@ -245,17 +264,24 @@ router.post('/:month/enhanced/excel', async (req, res) => {
         }
       : data.units.reduce((s, u) => s + Number(u[key] || 0), 0);
     const totalsRow = ws.addRow([
-      '', 'TOTALS', '',
-      sumCol('D', 'deposit'), sumCol('E', 'water'), sumCol('F', 'garbage'), sumCol('G', 'penalty'),
-      sumCol('H', 'monthly_rent'), sumCol('I', 'balance_bf'), sumCol('J', 'rent_due'),
-      sumCol('K', 'rent_paid'),
+      'TOTALS',
+      sumCol('B', 'water'), sumCol('C', 'garbage'), sumCol('D', 'penalty'),
+      sumCol('E', 'monthly_rent'), sumCol('F', 'balance_bf'), sumCol('G', 'rent_due'),
+      hasRows
+        ? {
+            formula: `SUMPRODUCT(IFERROR(VALUE(H${firstDataRow}:H${lastDataRow}),0))`,
+            result: data.units.reduce((s, u) => s + Number(u.rent_paid || 0), 0),
+          }
+        : data.units.reduce((s, u) => s + Number(u.rent_paid || 0), 0),
       '', '', '',
-      sumCol('O', 'balance'),
-      '',
+      sumCol('L', 'balance'),
+      '', '', '', '',
+      sumCol('Q', 'deposit'),
     ]);
     totalsRow.font = { bold: true, size: 9 };
-    for (let ci = 4; ci <= 11; ci++) totalsRow.getCell(ci).numFmt = '#,##0';
-    totalsRow.getCell(15).numFmt = '#,##0';
+    for (let ci = 2; ci <= 8; ci++) totalsRow.getCell(ci).numFmt = '#,##0';
+    totalsRow.getCell(12).numFmt = '#,##0';
+    totalsRow.getCell(17).numFmt = '#,##0';
     ws.addRow([]);
 
     // ─── SECTION 2: Work Done During the Month ───
@@ -268,7 +294,7 @@ router.post('/:month/enhanced/excel', async (req, res) => {
     const wHdr = ws.addRow([
       'WO No', 'Unit', 'Tenant', 'Problem Reported', 'Work Done',
       'Material Cost', 'Labour Cost', 'Total Cost', 'Responsible Party',
-      'Amount Recovered', 'Outstanding Recovery', 'Status', '', '', '',
+      'Amount Recovered', 'Outstanding Recovery', 'Status', '', '', '', '', '',
     ]);
     wHdr.font = { bold: true, size: 9, color: { argb: 'FFFFFFFF' } };
     wHdr.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFD97706' } };
@@ -276,14 +302,14 @@ router.post('/:month/enhanced/excel', async (req, res) => {
     wHdr.eachCell(c => { c.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true }; });
 
     if (data.work_summary.length === 0) {
-      ws.addRow(['No work/maintenance activities recorded for this month.', '', '', '', '', '', '', '', '', '', '', '', '', '', '']);
+      ws.addRow(['No maintenance activity recorded for this month.', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '']);
     } else {
       for (const w of data.work_summary) {
         ws.addRow([
           w.wo_number, w.unit, w.tenant, w.problem, w.work_done,
           w.material_cost || null, w.labour_cost || null, w.total_cost || null,
           w.responsible_party, w.amount_recovered || null, w.outstanding_recovery || null, w.status,
-          '', '', '',
+          '', '', '', '', '',
         ]);
       }
     }
@@ -298,7 +324,7 @@ router.post('/:month/enhanced/excel', async (req, res) => {
     const iHdr = ws.addRow([
       'Invoice No', 'Invoice Type', 'Property/Unit', 'Description', 'Amount (KES)',
       'Date Issued', 'Responsible Party', 'Payment Status', 'Amount Paid', 'Outstanding Amount',
-      '', '', '', '', '',
+      '', '', '', '', '', '', '',
     ]);
     iHdr.font = { bold: true, size: 9, color: { argb: 'FFFFFFFF' } };
     iHdr.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF7C3AED' } };
@@ -306,7 +332,7 @@ router.post('/:month/enhanced/excel', async (req, res) => {
     iHdr.eachCell(c => { c.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true }; });
 
     if (data.invoices_issued.length === 0) {
-      ws.addRow(['No invoices issued during this month.', '', '', '', '', '', '', '', '', '', '', '', '', '', '']);
+      ws.addRow(['No invoices issued during this month.', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '']);
     } else {
       for (const inv of data.invoices_issued) {
         ws.addRow([
@@ -314,7 +340,7 @@ router.post('/:month/enhanced/excel', async (req, res) => {
           inv.description, inv.amount || null,
           inv.date_issued ? new Date(inv.date_issued).toISOString().slice(0, 10) : '',
           inv.responsible_party, inv.payment_status, inv.amount_paid || null, inv.outstanding || null,
-          '', '', '', '', '',
+          '', '', '', '', '', '', '',
         ]);
       }
     }
@@ -328,17 +354,24 @@ router.post('/:month/enhanced/excel', async (req, res) => {
 
     const s = data.summary;
     const summaryData = [
-      ['Total Units', s.total_units, '', 'Total Rent Due', s.total_rent_due],
-      ['Occupied Units', s.occupied_units, '', 'Total Rent Paid/Collected', s.total_rent_paid],
-      ['Vacant Units', s.vacant_units, '', 'Total Deposit Collected', s.total_deposit_collected],
-      ['Booked Units', s.booked_units, '', 'Total Water Charges', s.total_water_charges],
-      ['Paid Units', s.paid_units, '', 'Penalties (Pending)', s.total_penalties],
-      ['Partially Paid Units', s.partially_paid_units, '', 'Penalties (Paid)', s.total_penalties_paid || 0],
-      ['Unpaid Units', s.unpaid_units, '', 'Total Outstanding Balance', s.total_outstanding],
+      ['Total Units', s.total_units, '', 'Total Monthly Charges', s.total_monthly_charges],
+      ['Occupied Units', s.occupied_units, '', 'Total Rent Due', s.total_rent_due],
+      ['Vacant Units', s.vacant_units, '', 'Total Rent Paid/Collected', s.total_rent_paid],
+      ['Booked Units', s.booked_units, '', 'Total Deposit Collected', s.total_deposit_collected],
+      ['Paid Units', s.paid_units, '', 'Total Water Charges', s.total_water_charges],
+      ['Partially Paid Units', s.partially_paid_units, '', 'Total Water Collected', s.total_water_collected],
+      ['Unpaid Units', s.unpaid_units, '', 'Total Garbage Charges', s.total_garbage_charges],
+      ['Overpayment Units', s.overpayment_units, '', 'Total Garbage Collected', s.total_garbage_collected],
+      ['New Tenants', s.new_tenants, '', 'Penalties (Pending)', s.total_penalties],
+      ['Vacated Tenants', s.vacated_tenants, '', 'Penalties (Paid)', s.total_penalties_paid || 0],
+      ['', '', '', 'Penalties Collected', s.total_penalty_collected],
+      ['', '', '', 'Opening Arrears B/F', s.total_opening_arrears],
+      ['', '', '', 'Opening Advance B/F (−)', -(s.total_opening_advance || 0)],
+      ['', '', '', 'Total Outstanding Balance', s.total_outstanding],
       ['', '', '', 'Total Advance/Overpayment', s.total_advance_overpayment],
-      ['Overpayment Units', s.overpayment_units, '', 'Total Credit Balance', s.total_credit_balance],
-      ['New Tenants', s.new_tenants, '', 'Total Tenant Recoveries', s.total_tenant_recoveries],
-      ['Vacated Tenants', s.vacated_tenants, '', 'Total Mgmt Maintenance Cost', s.total_mgmt_maintenance_cost],
+      ['', '', '', 'Total Credit Balance', s.total_credit_balance],
+      ['', '', '', 'Total Tenant Recoveries', s.total_tenant_recoveries],
+      ['', '', '', 'Total Mgmt Maintenance Cost', s.total_mgmt_maintenance_cost],
       ['', '', '', 'Total Work/Repair Cost', s.total_work_repair_cost],
       ['', '', '', 'Total Invoices Issued', s.total_invoices_issued],
     ];
@@ -352,17 +385,98 @@ router.post('/:month/enhanced/excel', async (req, res) => {
       r.getCell(5).numFmt = '#,##0';
     }
 
-    // Professional layout pass: auto-fit widths to content, wrap long tenant
-    // names/notes, auto row heights, number formats on money columns, A4
-    // landscape print setup. Header style/colors set above are preserved;
-    // page titles repeat logo + report name + period on every printed page.
+    // ─── RENT PAID BREAKDOWN (click the consolidated amount) ──────────────
+    // Every individual qualifying payment is listed with its applied amount,
+    // actual payment date, receipt, reference and method. SUM of this section
+    // equals the consolidated Rent Paid cell exactly. Full cash history
+    // (including deposits) remains on the Payment History sheet.
+    const breakdownAnchorByUnit = new Map();
+    const breakdownTitle = ws.addRow(['RENT PAID BREAKDOWN — INDIVIDUAL PAYMENTS']);
+    ws.mergeCells(`A${breakdownTitle.number}:N${breakdownTitle.number}`);
+    ws.getCell(`A${breakdownTitle.number}`).font = { bold: true, size: 12 };
+    ws.getRow(breakdownTitle.number).height = 22;
+    const bdHdr = ws.addRow([
+      'Unit Number', 'Tenant Name', 'Payment Date', 'Receipt No.', 'Transaction Reference',
+      'Payment Method', 'Applied to Rent Paid (KES)', 'Actual Payment Amount (KES)',
+      'Payment ID', 'Billing Period', '', '', '', '', '', '', '',
+    ]);
+    bdHdr.font = { bold: true, size: 9, color: { argb: 'FFFFFFFF' } };
+    bdHdr.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F766E' } };
+    bdHdr.eachCell(c => { c.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true }; });
+    const breakdownFirstRow = bdHdr.number + 1;
+    let breakdownLastRow = breakdownFirstRow - 1;
+    for (const u of data.units) {
+      for (const p of (u.payments || [])) {
+        const applied = Number(p.qualifying_amount || 0);
+        if (Math.abs(applied) < 0.005) continue; // deposit-only row stays in Payment History
+        const r = ws.addRow([
+          u.unit_number, u.tenant_name,
+          p.payment_date ? String(p.payment_date).slice(0, 10) : '',
+          p.receipt_number || '', p.transaction_ref || '', p.payment_mode || '',
+          applied, Number(p.amount || 0), p.payment_id || '', p.billing_period || '',
+          '', '', '', '', '', '', '',
+        ]);
+        breakdownLastRow = r.number;
+        r.getCell(7).numFmt = '#,##0.##';
+        r.getCell(8).numFmt = '#,##0.##';
+        if (!breakdownAnchorByUnit.has(u.unit_number)) breakdownAnchorByUnit.set(u.unit_number, r.number);
+      }
+      const priorCredit = Number(u.prior_credit || 0);
+      if (priorCredit > 0) {
+        const r = ws.addRow([
+          u.unit_number, u.tenant_name, 'Prior period', 'BALANCE B/F CREDIT', '-',
+          'Advance / credit', priorCredit, priorCredit, '', month,
+          '', '', '', '', '', '', '',
+        ]);
+        breakdownLastRow = r.number;
+        r.getCell(7).numFmt = '#,##0.##';
+        r.getCell(8).numFmt = '#,##0.##';
+        if (!breakdownAnchorByUnit.has(u.unit_number)) breakdownAnchorByUnit.set(u.unit_number, r.number);
+      }
+    }
+    if (breakdownLastRow < breakdownFirstRow) {
+      ws.addRow(['No qualifying rent payments recorded for this month.']);
+      breakdownLastRow = breakdownFirstRow;
+    }
+    const breakdownTotal = ws.addRow([
+      'TOTAL', '', '', '', '', '',
+      { formula: `SUM(G${breakdownFirstRow}:G${breakdownLastRow})`, result: Number(data.summary.total_rent_paid || 0) },
+      null, '', '', '', '', '', '', '', '', '',
+    ]);
+    breakdownTotal.font = { bold: true, size: 9 };
+    breakdownTotal.getCell(7).numFmt = '#,##0.##';
+
+    // Clicking the consolidated Rent Paid amount opens this tenant's breakdown.
+    // A HYPERLINK() formula keeps the amount live (SUMIFS over Payment History
+    // column Q) while making the displayed number itself clickable. ExcelJS can
+    // serialise a hyperlink OR a formula per cell, never both; HYPERLINK gives
+    // us both behaviours in the one cell.
+    for (const u of data.units) {
+      const mainRow = mainRowByUnit.get(u.unit_number);
+      const anchor = breakdownAnchorByUnit.get(u.unit_number);
+      if (!mainRow || !anchor) continue;
+      const paidCell = ws.getRow(mainRow).getCell(8);
+      const paidFormula = rentPaidFormulaByRow.get(mainRow);
+      if (!paidFormula) continue;
+      paidCell.value = {
+        formula: `HYPERLINK("#'Enhanced Monthly Report'!A${anchor}",${paidFormula})`,
+        result: Number(u.rent_paid || 0),
+      };
+      paidCell.font = { size: 9, color: { argb: 'FF2563EB' }, underline: true };
+    }
+
+    // Professional layout pass: ordinary 10-unit columns, wide text columns
+    // retained, overflow into empty neighbours, wrap and auto-height when a
+    // neighbour is populated, A4 landscape print setup.
     finishSheet(ws, {
       headerRowNum: 6,
       dataStartRow: firstDataRow,
       landscape: true,
       repeatHeaders: false,
       maxColWidth: 40,
-      moneyCols: [4, 5, 6, 7, 8, 9, 10, 11, 12, 15],
+      moneyCols: [2, 3, 4, 5, 6, 7, 8, 12, 17],
+      standardWidth: 10,
+      wideColumns: [9, 10, 11, 14, 15],
     });
 
     // ─── PAYMENT HISTORY SHEET (complete, traceable transaction log) ───────
@@ -378,15 +492,15 @@ router.post('/:month/enhanced/excel', async (req, res) => {
       { key: 'rent', width: 13 }, { key: 'garb', width: 13 }, { key: 'wat', width: 12 },
       { key: 'pen', width: 12 }, { key: 'dep', width: 13 }, { key: 'arr', width: 12 },
       { key: 'chg', width: 14 }, { key: 'mode', width: 12 }, { key: 'st', width: 12 },
-      { key: 'bp', width: 12 },
+      { key: 'bp', width: 12 }, { key: 'qualifying', width: 14 },
     ];
     ph.columns = phCols;
     ph.addRow(['PAYMENT HISTORY — EVERY GENUINE TRANSACTION FOR THE PERIOD']);
-    ph.mergeCells('A1:P1');
+    ph.mergeCells('A1:Q1');
     ph.getCell('A1').font = { bold: true, size: 13, color: { argb: 'FF1E40AF' } };
     ph.getCell('A1').alignment = { horizontal: 'center' };
     ph.addRow([`Period: ${monthLabel}${propLabel}`]);
-    ph.mergeCells('A2:P2');
+    ph.mergeCells('A2:Q2');
     ph.getCell('A2').font = { italic: true, size: 11 };
     ph.getCell('A2').alignment = { horizontal: 'center' };
     ph.addRow([]);
@@ -394,6 +508,7 @@ router.post('/:month/enhanced/excel', async (req, res) => {
       'Unit No', 'Tenant Name', 'Payment Date', 'Receipt No.', 'Transaction Ref',
       'Amount (KES)', '→ Rent', '→ Garbage', '→ Water', '→ Penalties',
       '→ Deposit', '→ Arrears', 'Charge Applied', 'Mode', 'Status', 'Billing Period',
+      '→ Rent Paid (KES)',
     ]);
     phHdr.font = { bold: true, size: 9, color: { argb: 'FFFFFFFF' } };
     phHdr.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F766E' } };
@@ -415,6 +530,7 @@ router.post('/:month/enhanced/excel', async (req, res) => {
           p.alloc_rent || null, p.alloc_garbage || null, p.alloc_water || null,
           p.alloc_penalty || null, p.alloc_deposit || null, p.alloc_arrears || null,
           p.charge_allocated || null, p.payment_mode, p.status, p.billing_period,
+          Number(p.qualifying_amount || 0),
         ]);
         if (!phAnchorByUnit.has(u.unit_number)) phAnchorByUnit.set(u.unit_number, r.number);
         phTotal++;
@@ -427,22 +543,19 @@ router.post('/:month/enhanced/excel', async (req, res) => {
       landscape: true,
       repeatHeaders: true,
       maxColWidth: 40,
-      moneyCols: [6, 7, 8, 9, 10, 11, 12, 13],
+      moneyCols: [6, 7, 8, 9, 10, 11, 12, 13, 17],
+      standardWidth: 10,
+      wideColumns: [2, 4, 5],
     });
 
-    // ─── DRILL-DOWN COLUMN on the main sheet ───────────────────────────────
-    // Column P: a clickable link from each tenant's consolidated row to their
-    // full transaction list in Payment History (numeric columns untouched).
-    ws.getColumn(17).width = 18;
-    ws.getCell('Q6').value = 'Payments (click)';
-    ws.getCell('Q6').font = { bold: true, size: 9, color: { argb: 'FFFFFFFF' } };
-    ws.getCell('Q6').fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF2563EB' } };
-    ws.getCell('Q6').alignment = { horizontal: 'center', vertical: 'middle', wrapText: true };
-    for (let i = 0; i < data.units.length; i++) {
-      const u = data.units[i];
-      const rowNum = firstDataRow + i;
+    // ─── EXPANDABLE PAYMENT DETAILS (column N) ─────────────────────────────
+    // One clickable link per tenant to EVERY genuine transaction in Payment
+    // History. The consolidated amount itself links to the breakdown section.
+    for (const u of data.units) {
+      const rowNum = mainRowByUnit.get(u.unit_number);
+      if (!rowNum) continue;
       const anchor = phAnchorByUnit.get(u.unit_number);
-      const cell = ws.getCell(`Q${rowNum}`);
+      const cell = ws.getRow(rowNum).getCell(14);
       if (anchor) {
         cell.value = {
           text: `${u.payment_count || (u.payments || []).length} payment(s) →`,

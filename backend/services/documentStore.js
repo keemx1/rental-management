@@ -1460,11 +1460,10 @@ function buildEnhancedMonthlyReportHtml(data, f, meta = {}) {
   const unitsRows = (data.units || []).map((u) => {
     const rowCls = u.status === 'VACANT' ? 'vacant' : u.status === 'BOOKED' ? 'booked' : '';
     const tenantName = u.status === 'VACANT' ? '<em>&mdash; VACANT &mdash;</em>' : esc(u.tenant_name || '');
+    // Same order as the Excel Enhanced sheet: specified financial columns
+    // first, tenant identity and Deposit retained afterwards (never in Due).
     return `<tr class="${rowCls}">`
       + `<td><strong>${esc(u.unit_number || '')}</strong></td>`
-      + `<td>${tenantName}</td>`
-      + `<td>${esc(u.telephone || '')}</td>`
-      + `<td class="num">${fmt(u.deposit)}</td>`
       + `<td class="num">${fmt(u.water)}</td>`
       + `<td class="num">${fmt(u.garbage)}</td>`
       + `<td class="num">${fmt(u.penalty)}</td>`
@@ -1477,13 +1476,15 @@ function buildEnhancedMonthlyReportHtml(data, f, meta = {}) {
       + `<td>${esc(u.payment_date || '').replace(/\n/g, '<br>')}</td>`
       + `<td class="num">${fmt(u.balance)}</td>`
       + `<td>${statusCell(u.status)}</td>`
+      + `<td>${tenantName}</td>`
+      + `<td>${esc(u.telephone || '')}</td>`
+      + `<td class="num">${fmt(u.deposit)}</td>`
       + `</tr>`;
   }).join('') || '<tr><td colspan="16" class="empty-note">No unit records for this period.</td></tr>';
 
   const sum = (key) => (data.units || []).reduce((s, u) => s + Number(u[key] || 0), 0);
   const unitsTotals = `<tr class="totals">`
-    + `<td colspan="3">TOTALS (${(data.units || []).length} units)</td>`
-    + `<td class="num">${fmt(sum('deposit'))}</td>`
+    + `<td>TOTALS (${(data.units || []).length} units)</td>`
     + `<td class="num">${fmt(sum('water'))}</td>`
     + `<td class="num">${fmt(sum('garbage'))}</td>`
     + `<td class="num">${fmt(sum('penalty'))}</td>`
@@ -1494,6 +1495,8 @@ function buildEnhancedMonthlyReportHtml(data, f, meta = {}) {
     + `<td colspan="3"></td>`
     + `<td class="num">${fmt(sum('balance'))}</td>`
     + `<td></td>`
+    + `<td colspan="2"></td>`
+    + `<td class="num">${fmt(sum('deposit'))}</td>`
     + `</tr>`;
 
   const workRows = (data.work_summary || []).map((w) => `
@@ -1546,7 +1549,8 @@ function buildEnhancedMonthlyReportHtml(data, f, meta = {}) {
       <td class="num">${fmt(p.charge_allocated)}</td>
       <td>${esc(p.payment_mode || '')}</td>
       <td>${esc(p.status || '')}</td>
-    </tr>`).join('') || '<tr><td colspan="15" class="empty-note">No payments recorded for this period.</td></tr>';
+      <td class="num">${fmt(p.qualifying_amount)}</td>
+    </tr>`).join('') || '<tr><td colspan="16" class="empty-note">No payments recorded for this period.</td></tr>';
   const paymentTotals = allPays.length ? `<tr class="totals">`
     + `<td colspan="5">TOTAL (${allPays.length} payments)</td>`
     + `<td class="num">${fmt(allPays.reduce((s, { p }) => s + Number(p.amount || 0), 0))}</td>`
@@ -1558,6 +1562,7 @@ function buildEnhancedMonthlyReportHtml(data, f, meta = {}) {
     + `<td class="num">${fmt(allPays.reduce((s, { p }) => s + Number(p.alloc_arrears || 0), 0))}</td>`
     + `<td class="num">${fmt(allPays.reduce((s, { p }) => s + Number(p.charge_allocated || 0), 0))}</td>`
     + `<td colspan="2"></td>`
+    + `<td class="num">${fmt(allPays.reduce((s, { p }) => s + Number(p.qualifying_amount || 0), 0))}</td>`
     + `</tr>` : '';
 
   // Unit-record vs configured-units mismatch (single-property runs only) —
@@ -1586,6 +1591,12 @@ function buildEnhancedMonthlyReportHtml(data, f, meta = {}) {
     rent_collection_pct: pctLabel(f.rentCollection),
     water_billed: fmt(f.waterBilled),
     water_collected: fmt(f.waterCollected),
+    garbage_billed: fmt(f.garbageBilled),
+    garbage_collected: fmt(f.garbageCollected),
+    penalty_billed: fmt(f.penaltyBilled),
+    penalty_collected: fmt(f.penaltyCollected),
+    opening_arrears: fmt(f.openingArrears),
+    opening_advance: fmt(f.openingAdvance),
     gross_collected: fmt(f.gross),
     commission_total: fmt(f.commissionTotal),
     work_expenses: fmt(f.woExpenses),
