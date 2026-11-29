@@ -932,6 +932,11 @@ async function approvePaymentOnce(id) {
       let otherSettled = 0;
       let garbageFeeSettled = 0;
       let waterSettled = 0;
+      // Water money is split between the flat tenant charge and the metered
+      // invoice register. Only the metered part may be linked to water invoices;
+      // posting the flat part as well silently cancels an unpaid invoice balance.
+      let flatWaterSettled = 0;
+      let waterInvoiceSettled = 0;
       let rentSettled = 0;
       let depositSettled = 0;
 
@@ -1019,12 +1024,13 @@ async function approvePaymentOnce(id) {
         const settle = Math.min(totalWaterOwed, remaining);
         // Flat one-time water first (legacy field), then metered invoices oldest first.
         const flatSettled = Math.min(waterChargeShortfall, settle);
+        flatWaterSettled = flatSettled;
         waterChargePaid += flatSettled;
-        let invoiceSettled = settle - flatSettled;
+        let invoiceRemaining = settle - flatSettled;
         for (const w of waterInvoiceRows) {
-          if (invoiceSettled <= 0) break;
+          if (invoiceRemaining <= 0) break;
           const owed = Number(w.payable || w.total_amount || 0);
-          const apply = Math.min(owed, invoiceSettled);
+          const apply = Math.min(owed, invoiceRemaining);
           if (apply <= 0) continue;
           // Only a FULLY settled invoice flips to Paid - a partial settle leaves
           // it open (the remainder stays owed; the register twin carries the
@@ -1035,7 +1041,8 @@ async function approvePaymentOnce(id) {
               [w.id]
             );
           }
-          invoiceSettled -= apply;
+          waterInvoiceSettled += apply;
+          invoiceRemaining -= apply;
         }
         waterSettled = settle;
         remaining -= settle;
@@ -1106,6 +1113,13 @@ async function approvePaymentOnce(id) {
         arrearsSettled,
         garbageFeeSettled,
         waterSettled,
+        // Audited water split: `waterSettled` is what the tenant paid toward
+        // water in total; only `waterInvoiceSettled` belongs on the invoice
+        // register. Kept on the snapshot so deletion reversal and PDFs agree.
+        waterFlatBefore: waterChargeShortfall,
+        flatWaterSettled,
+        waterInvoiceSettled,
+        currentMonthWaterOwed: currentMonthMetered,
         rentSettled,
         penaltySettled,
         maintenanceSettled,
@@ -2428,7 +2442,12 @@ async function reversePaymentAllocation(payment) {
     if (tenant) {
       const dep = num(alloc.depositSettled);
       const gar = num(alloc.garbageFeeSettled);
-      const wat = num(alloc.waterSettled);
+      // Only the FLAT water part moved the tenant's water-charge counter. The
+      // metered invoice part lives on invoice_register and is reversed via its
+      // payment links. Legacy snapshots without the split keep the old delta.
+      const wat = Number.isFinite(Number(alloc.flatWaterSettled))
+        ? num(alloc.flatWaterSettled)
+        : num(alloc.waterSettled);
       const arr = num(alloc.arrearsSettled);
       const rent = num(alloc.rentSettled);
       const agr = num(alloc.agreementSettled);
@@ -2615,7 +2634,12 @@ async function recalculateAll(tenantCode, excludeId = null) {
     }
     depositPaid = Math.min(depositAmount, depositPaid + num(bd.depositSettled));
     garbageFeePaid = Math.min(garbageFeeAmount, garbageFeePaid + num(bd.garbageFeeSettled));
-    waterChargePaid = Math.min(waterChargeAmount, waterChargePaid + num(bd.waterSettled));
+    // Only the flat tenant charge belongs on this counter. Metered water is
+    // reconstructed from the invoice register/links, not from the total paid.
+    const flatPart = Number.isFinite(Number(bd.flatWaterSettled))
+      ? num(bd.flatWaterSettled)
+      : num(bd.waterSettled);
+    waterChargePaid = Math.min(waterChargeAmount, waterChargePaid + flatPart);
     agreementPaid = agreementPaid + num(bd.agreementSettled);
     if (billingMonthOfPayment(row) === cycleMonth) {
       rentPaidCycle = Math.min(rentAmount, rentPaidCycle + num(bd.rentSettled));
@@ -3543,8 +3567,14 @@ function splitAllocForLinking(allocation, paymentType) {
   if (paymentType === 'deposit') {
     return [{ bucket: 'deposit', amount: get('depositSettled') }];
   }
+  // ONLY metered water settles water invoices. New snapshots carry the exact
+  // split; legacy snapshots without it keep their historical linking amount so
+  // deletion reversal stays exact until a scoped correction rewrites them.
+  const waterForInvoices = allocation && Number.isFinite(Number(allocation.waterInvoiceSettled))
+    ? Number(allocation.waterInvoiceSettled)
+    : get('waterSettled');
   return [
-    { bucket: 'water', amount: get('waterSettled') },
+    { bucket: 'water', amount: waterForInvoices },
     { bucket: 'maintenance', amount: get('maintenanceSettled') },
     { bucket: 'other', amount: get('otherSettled') },
     {
