@@ -157,6 +157,14 @@
     body {
       padding-bottom: 110px;
     }
+    /* Print uses a native repeating footer with a reserved bottom margin.
+       The screen copy above stays visible in Preview; hiding it only in print
+       prevents the opaque fixed layer from painting over flowing body text. */
+    @media print {
+      .page-footer { display: none !important; }
+      .body { break-inside: auto; page-break-inside: auto; }
+      .body p { overflow-wrap: anywhere; orphans: 2; widows: 2; }
+    }
   </style>
 </head>
 <body>

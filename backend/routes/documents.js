@@ -1,6 +1,7 @@
 const express = require('express');
 const fs = require('fs');
 const { requireAuthActive } = require('../middleware/auth');
+const { query } = require('../config/database');
 const store = require('../storage/store');
 const whatsapp = require('../config/whatsapp');
 
@@ -216,45 +217,102 @@ router.post('/letters/batch', async (req, res) => {
 });
 
 // ─── Blank Letterhead / Custom Notice ───────────────────────────────────────
-// One individual notice per selected tenant: its own numbered PDF letter under
-// that tenant's records (letterhead/footer/watermark are automatic). Creation
-// only — nothing is ever sent here; Send happens per row, by the user.
-router.post('/letters/custom-notice', async (req, res) => {
+// Five independent recipient modes — Tenant, Unit Number, Property, Landlord
+// and External Recipient — share the exact same official-letter pipeline.
+// Each request produces its own numbered PDF and document row; nothing is
+// ever sent here (Send stays a deliberate per-row action in the Documents Hub).
+//
+// The original `tenant_codes` request shape is deliberately preserved: the
+// frontend still sends it for tenant/unit/property, so that path is unchanged.
+// Landlord/external notices use the additive `recipients` request shape and
+// carry their resolved identity on the document row (never a fake tenant).
+
+const CUSTOM_NOTICE_SAFE_VARS = {
+  TENANT_NAME: 'tenant_name',
+  UNIT_NUMBER: 'unit_label',
+  PROPERTY_NAME: 'property_name',
+  TENANT_PHONE: 'phone_number',
+  PHONE_NUMBER: 'phone_number',
+  RECIPIENT_NAME: 'recipient_name',
+  TODAY: 'today',
+  DATE: 'today',
+};
+
+const CUSTOM_NOTICE_MONTHS = ['January', 'February', 'March', 'April', 'May', 'June',
+  'July', 'August', 'September', 'October', 'November', 'December'];
+
+const CUSTOM_NOTICE_TYPES = new Set(['tenant', 'unit', 'property', 'landlord', 'external']);
+
+function customNoticeDateLine(noticeDate) {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(noticeDate || '');
+  const month = match ? Number(match[2]) : 0;
+  const dom = match ? Number(match[3]) : 0;
+  const ok = !!match && month >= 1 && month <= 12 && dom >= 1 && dom <= 31;
+  const day = ok ? noticeDate : new Date().toISOString().slice(0, 10);
+  const [y, m, d] = day.split('-');
+  return { day, line: `${d} ${CUSTOM_NOTICE_MONTHS[Number(m) - 1]} ${y}` };
+}
+
+function fillCustomNotice(text, data) {
+  return String(text || '').replace(/\{\{(\w+)\}\}/g, (_, k) => {
+    const canon = CUSTOM_NOTICE_SAFE_VARS[k.toUpperCase()];
+    const val = canon ? data[canon] : null;
+    return val != null ? String(val) : '';
+  });
+}
+
+function customRecipientLabel(item) {
+  if (!item || typeof item !== 'object') return String(item || 'recipient');
+  return String(item.name || item.tenant_name || item.tenant_code || item.landlord_name || item.landlord_id || 'recipient');
+}
+
+function customNoticePaybills(item) {
+  const raw = Array.isArray(item.property_paybill_numbers)
+    ? item.property_paybill_numbers
+    : Array.isArray(item.properties)
+      ? item.properties.map((p) => (p && typeof p === 'object'
+        ? (p.house_paybill_number || p.paybill_number)
+        : p))
+      : [];
+  return [...new Set(raw.map((p) => String(p || '').trim()).filter(Boolean))];
+}
+
+async function handleCustomNoticeRequest(req, res, previewOnly = false) {
   try {
-    const { tenant_codes, subject, body, notice_date } = req.body || {};
-    const codes = [...new Set(
-      (Array.isArray(tenant_codes) ? tenant_codes : [])
+    const payload = req.body || {};
+    const { subject, body, notice_date } = payload;
+    const legacyCodes = [...new Set(
+      (Array.isArray(payload.tenant_codes) ? payload.tenant_codes : [])
         .map((c) => String(c || '').trim()).filter(Boolean)
     )];
-    if (!codes.length) return res.status(400).json({ error: 'Select at least one recipient' });
-    if (codes.length > 100) {
-      return res.status(400).json({ error: `Too many recipients (${codes.length}). Max 100 per notice.` });
+    const hasRecipientList = Array.isArray(payload.recipients) && payload.recipients.length > 0;
+    const recipientType = String(payload.recipient_type || (hasRecipientList ? '' : 'tenant')).trim().toLowerCase();
+    if (!CUSTOM_NOTICE_TYPES.has(recipientType)) {
+      return res.status(400).json({ error: `Unsupported recipient type: ${recipientType || '(missing)'}` });
     }
-    const { resolveLetterData, bodyToHtml, styledBodyToHtml, validateLetterContent } = require('../services/letterService');
-    // Custom notices may only use tenant-facing variables. Internal/financial
-    // data (arrears, balances, landlord info …) can never appear (spec §4).
-    const SAFE_CUSTOM_VARS = {
-      TENANT_NAME: 'tenant_name',
-      UNIT_NUMBER: 'unit_label',
-      PROPERTY_NAME: 'property_name',
-      TENANT_PHONE: 'phone_number',
-      PHONE_NUMBER: 'phone_number',
-      RECIPIENT_NAME: 'recipient_name',
-      TODAY: 'today',
-      DATE: 'today',
-    };
+    const recipients = hasRecipientList
+      ? payload.recipients.map((r) => (r && typeof r === 'object' ? r : { tenant_code: r }))
+      : legacyCodes.map((code) => ({ tenant_code: code }));
+    if (!recipients.length) return res.status(400).json({ error: 'Select at least one recipient' });
+    if (recipients.length > 100) {
+      return res.status(400).json({ error: `Too many recipients (${recipients.length}). Max 100 per notice.` });
+    }
+
+    const { resolveLetterData, styledBodyToHtml, validateLetterContent } = require('../services/letterService');
+    // Custom notices may only use recipient-facing variables. Internal/financial
+    // data (arrears, balances, rent ledger …) can never appear (spec §4).
     const rawText = `${subject != null ? subject : ''}\n${body != null ? body : ''}`;
     const usedVars = [...new Set([...rawText.matchAll(/\{\{(\w+)\}\}/g)].map((m) => m[1].toUpperCase()))];
-    const disallowed = usedVars.filter((v) => !SAFE_CUSTOM_VARS[v]);
+    const disallowed = usedVars.filter((v) => !CUSTOM_NOTICE_SAFE_VARS[v]);
     if (disallowed.length) {
       return res.status(400).json({
-        error: `Variable {{${disallowed[0]}}} is not allowed in a custom notice. Allowed: ${Object.keys(SAFE_CUSTOM_VARS).map((v) => `{{${v}}}`).join(', ')}`,
+        error: `Variable {{${disallowed[0]}}} is not allowed in a custom notice. Allowed: ${Object.keys(CUSTOM_NOTICE_SAFE_VARS).map((v) => `{{${v}}}`).join(', ')}`,
         problems: disallowed.map((v) => `variable {{${v}}} is not allowed in custom notices`),
       });
     }
     // Probe makes safe vars "resolvable" so validation checks missing/bad
     // words without flagging them; unsafe vars were rejected above.
-    const safeProbe = Object.fromEntries(Object.values(SAFE_CUSTOM_VARS).map((k) => [k, '—']));
+    const safeProbe = Object.fromEntries(Object.values(CUSTOM_NOTICE_SAFE_VARS).map((k) => [k, '—']));
     const problems = validateLetterContent({
       subject: subject != null ? subject : '',
       body: body != null ? body : '',
@@ -263,73 +321,261 @@ router.post('/letters/custom-notice', async (req, res) => {
     if (problems.length) {
       return res.status(400).json({ error: 'Document validation failed: ' + problems[0], problems });
     }
+
     const finalSubject = String(subject).trim();
     const finalBody = String(body);
-    const dateOk = /^\d{4}-\d{2}-\d{2}$/.test(notice_date || '');
-    const noticeDay = dateOk ? notice_date : new Date().toISOString().slice(0, 10);
-    const MONTHS_FULL = ['January','February','March','April','May','June','July',
-      'August','September','October','November','December'];
-    const [ny, nm, nd] = noticeDay.split('-');
-    const dateLine = `${nd} ${MONTHS_FULL[Number(nm) - 1]} ${ny}`;
-    const fillCustom = (text, data) => String(text || '').replace(/\{\{(\w+)\}\}/g, (_, k) => {
-      const canon = SAFE_CUSTOM_VARS[k.toUpperCase()];
-      const val = canon ? data[canon] : null;
-      return val != null ? String(val) : '';
-    });
+    const { day: noticeDay, line: dateLine } = customNoticeDateLine(notice_date);
     const { generateLetterPdfFile } = require('../services/documentStore');
     const results = [];
-    for (const code of codes) {
-      try {
+
+    const composeNotice = (ctx) => {
+      const data = { ...(ctx.data || {}), today: dateLine };
+      return {
+        data,
+        subject: fillCustomNotice(finalSubject, data),
+        body: fillCustomNotice(finalBody, data),
+        bodyHtml: styledBodyToHtml(fillCustomNotice(finalBody, data), data),
+      };
+    };
+
+    const emit = async (ctx) => {
+      const composed = composeNotice(ctx);
+      const docNumber = await store.generateLetterNumber();
+      const pdf = await generateLetterPdfFile({
+        docNumber,
+        subject: composed.subject,
+        recipientBlock: ctx.recipientBlock,
+        bodyHtml: composed.bodyHtml,
+        senderName: composed.data.sender_name,
+        senderTitle: composed.data.sender_title,
+        templateKey: 'custom_notice',
+        dateLine,
+      });
+      const doc = await store.createDocument({
+        doc_type: 'letter',
+        doc_number: docNumber,
+        title: composed.subject,
+        filename: pdf.filename,
+        file_path: pdf.file_path,
+        tenant_code: ctx.links.tenant_code || null,
+        house_paybill_number: ctx.links.house_paybill_number || null,
+        property_name: ctx.links.property_name || null,
+        unit_label: ctx.links.unit_label || null,
+        doc_date: noticeDay,
+        template_key: 'custom_notice',
+        status: 'Finalized',
+        body_text: composed.body,
+        resolved_recipient: ctx.recipientBlock,
+        recipient_type: recipientType,
+        recipient_name: ctx.recipientName || null,
+        recipient_phone: ctx.recipientPhone || null,
+        recipient_properties: ctx.properties && ctx.properties.length ? JSON.stringify(ctx.properties) : null,
+      });
+      results.push({
+        recipient_type: recipientType,
+        ...ctx.resultMeta,
+        ok: true,
+        doc_id: doc.id,
+        doc_number: docNumber,
+      });
+    };
+
+    const resolveOne = async (item) => {
+      if (recipientType === 'tenant' || recipientType === 'unit' || recipientType === 'property') {
+        const code = String(item.tenant_code || item.code || '').trim();
+        if (!code) throw new Error('Tenant code is required');
         const resolved = await resolveLetterData('custom_notice', code, {}, req.user);
         if (!resolved.data.tenant_name) throw new Error(`Tenant ${code} not found`);
-        resolved.data.today = dateLine; // {{TODAY}} matches the notice date
-        const docSubject = fillCustom(finalSubject, resolved.data);
-        const docBody = fillCustom(finalBody, resolved.data);
-        const docNumber = await store.generateLetterNumber();
-        const pdf = await generateLetterPdfFile({
-          docNumber,
-          subject: docSubject,
+        const savedPhone = String(resolved.data.phone_number || '').trim();
+        return {
+          data: resolved.data,
           recipientBlock: resolved.recipient_block,
-          bodyHtml: styledBodyToHtml(docBody, resolved.data),
-          senderName: resolved.data.sender_name,
-          senderTitle: resolved.data.sender_title,
-          templateKey: 'custom_notice',
+          recipientName: resolved.data.tenant_name,
+          recipientPhone: savedPhone,
+          properties: resolved.data.property_name ? [{ property_name: resolved.data.property_name }] : [],
+          links: {
+            tenant_code: code,
+            house_paybill_number: resolved.data.house_paybill_number || null,
+            property_name: resolved.data.property_name || null,
+            unit_label: resolved.data.unit_label || null,
+          },
+          resultMeta: {
+            tenant_code: code,
+            tenant_name: resolved.data.tenant_name,
+            unit_label: resolved.data.unit_label,
+            phone_number: savedPhone,
+          },
+        };
+      }
+
+      if (recipientType === 'landlord') {
+        const landlordId = Number(item.landlord_id != null ? item.landlord_id : item.id);
+        if (!Number.isInteger(landlordId)) throw new Error('Select a landlord from the saved landlord list');
+        const landlordRows = await query(
+          `SELECT id, name, phone, email FROM landlords WHERE id = $1`, [landlordId]
+        );
+        const landlord = landlordRows.rows[0];
+        if (!landlord) throw new Error(`Landlord ${landlordId} not found`);
+        const allProperties = (await query(
+          `SELECT paybill_number, house_name FROM houses WHERE landlord_id = $1 ORDER BY house_name`, [landlordId]
+        )).rows.map((p) => ({
+          paybill_number: String(p.paybill_number),
+          house_name: p.house_name,
+        }));
+        const wanted = customNoticePaybills(item);
+        const scope = String(item.property_scope || item.scope || (wanted.length ? 'specific' : 'all'))
+          .trim().toLowerCase();
+        if (!['all', 'specific'].includes(scope)) throw new Error('Invalid landlord property scope');
+        let properties = allProperties;
+        if (scope === 'specific') {
+          if (!wanted.length) throw new Error('Select at least one property for this landlord');
+          const wantedSet = new Set(wanted);
+          properties = allProperties.filter((p) => wantedSet.has(p.paybill_number));
+          if (properties.length !== wantedSet.size) {
+            throw new Error('One or more selected properties do not belong to this landlord');
+          }
+        }
+        const landlordPhone = String(landlord.phone || '').trim();
+        const scopeLabel = scope === 'all' ? 'All registered properties' : 'Selected properties';
+        const propertyLines = properties.length
+          ? properties.map((p) => `- ${p.house_name}`).join('\n')
+          : '- No registered properties';
+        const recipientBlock = [
+          landlord.name,
+          `Landlord — ${scopeLabel}`,
+          propertyLines,
+          landlordPhone ? `Phone: ${landlordPhone}` : '',
+        ].filter(Boolean).join('\n');
+        const propertyNames = properties.map((p) => p.house_name).join(', ') || '—';
+        const resolved = await resolveLetterData('custom_notice', null, {
+          tenant_name: landlord.name,
+          recipient_name: landlord.name,
+          landlord_name: landlord.name,
+          unit_label: '—',
+          property_name: propertyNames,
+          property_address: propertyNames,
+          phone_number: landlordPhone,
+        }, req.user);
+        return {
+          data: resolved.data,
+          recipientBlock,
+          recipientName: landlord.name,
+          recipientPhone: landlordPhone,
+          properties,
+          links: {
+            tenant_code: null,
+            house_paybill_number: null,
+            property_name: propertyNames,
+            unit_label: null,
+          },
+          resultMeta: {
+            landlord_id: landlordId,
+            landlord_name: landlord.name,
+            property_scope: scope,
+            property_count: properties.length,
+            phone_number: landlordPhone,
+          },
+        };
+      }
+
+      // External recipient: a name + manual WhatsApp number only. No tenant,
+      // landlord, unit, property or user record is created — the document row
+      // itself carries the identity supplied by the operator.
+      const name = String(item.name || item.recipient_name || '').trim();
+      const rawPhone = String(item.phone_number || item.phone || '').trim();
+      if (!name) throw new Error('Recipient name is required');
+      if (!rawPhone) throw new Error('WhatsApp number is required');
+      let phone;
+      try {
+        phone = whatsapp.normalizePhone(rawPhone);
+      } catch (phoneErr) {
+        throw new Error(`Invalid WhatsApp number for ${name}: ${phoneErr.message}`);
+      }
+      const address = String(item.address || item.recipient_address || '').trim();
+      const recipientBlock = [
+        name,
+        'External Recipient',
+        `Phone: ${phone}`,
+        address,
+      ].filter(Boolean).join('\n');
+      const resolved = await resolveLetterData('custom_notice', null, {
+        tenant_name: name,
+        recipient_name: name,
+        unit_label: '—',
+        property_name: address || '—',
+        phone_number: phone,
+      }, req.user);
+      return {
+        data: resolved.data,
+        recipientBlock,
+        recipientName: name,
+        recipientPhone: phone,
+        properties: [],
+        links: {
+          tenant_code: null,
+          house_paybill_number: null,
+          property_name: null,
+          unit_label: null,
+        },
+        resultMeta: { name, phone_number: phone },
+      };
+    };
+
+    if (previewOnly) {
+      try {
+        const ctx = await resolveOne(recipients[0]);
+        const composed = composeNotice(ctx);
+        const { buildLetterHtml } = require('../services/documentStore');
+        const { applyStampWithFallback } = require('../services/officialStamp');
+        const html = applyStampWithFallback(buildLetterHtml({
+          subject: composed.subject,
+          recipientBlock: ctx.recipientBlock,
           dateLine,
-        });
-        const doc = await store.createDocument({
-          doc_type: 'letter',
-          doc_number: docNumber,
-          title: docSubject,
-          filename: pdf.filename,
-          file_path: pdf.file_path,
-          tenant_code: code,
-          house_paybill_number: resolved.data.house_paybill_number || null,
-          property_name: resolved.data.property_name || null,
-          unit_label: resolved.data.unit_label || null,
-          doc_date: noticeDay,
-          template_key: 'custom_notice',
-          status: 'Finalized',
-          body_text: docBody,
-          resolved_recipient: resolved.recipient_block,
-        });
-        results.push({
-          tenant_code: code, tenant_name: resolved.data.tenant_name,
-          unit_label: resolved.data.unit_label, ok: true,
-          doc_id: doc.id, doc_number: docNumber,
+          refNo: 'PREVIEW — not saved',
+          bodyHtml: composed.bodyHtml,
+          senderName: composed.data.sender_name,
+          senderTitle: composed.data.sender_title,
+        }));
+        return res.json({
+          html,
+          subject: composed.subject,
+          body: composed.body,
+          recipient_block: ctx.recipientBlock,
+          recipient_count: recipients.length,
         });
       } catch (err) {
-        results.push({ tenant_code: code, ok: false, error: err.message || 'Failed to create notice' });
+        return res.status(400).json({ error: err.message || 'Failed to resolve preview recipient' });
       }
     }
+
+    for (const item of recipients) {
+      try {
+        await emit(await resolveOne(item));
+      } catch (err) {
+        results.push({
+          recipient_type: recipientType,
+          ...(item && typeof item === 'object' ? item : {}),
+          name: customRecipientLabel(item),
+          ok: false,
+          error: err.message || 'Failed to create notice',
+        });
+      }
+    }
+
     const created = results.filter((r) => r.ok).length;
     if (!created) {
       return res.status(400).json({ error: 'No notices created: ' + (results[0] ? results[0].error : 'unknown error'), results });
     }
     res.status(201).json({ created, failed: results.length - created, sent: 0, results });
   } catch (err) {
-    res.status(500).json({ error: err.message || 'Failed to create custom notices' });
+    res.status(500).json({ error: err.message || (previewOnly ? 'Failed to preview custom notice' : 'Failed to create custom notices') });
   }
-});
+}
+
+// Preview renders the FIRST resolved recipient using the identical letterhead,
+// stamp and substitution pipeline as creation — without saving or sending.
+router.post('/letters/custom-notice/preview', (req, res) => handleCustomNoticeRequest(req, res, true));
+router.post('/letters/custom-notice', (req, res) => handleCustomNoticeRequest(req, res, false));
 
 // Create a letter: Draft (no PDF yet) or Finalized (numbered + PDF stored).
 router.post('/letters', async (req, res) => {
@@ -625,14 +871,18 @@ router.post('/:id/share-whatsapp', async (req, res) => {
       return res.status(400).json({ error: 'Generate the PDF first before sharing' });
     }
 
-    const phone = req.body?.phone_number || doc.tenant_phone;
+    // Registered recipients (tenant/landlord) use the number resolved and
+    // saved when the notice was created; external recipients use only the
+    // number the operator entered manually. An explicit body value remains
+    // available for the existing operator override paths.
+    const phone = req.body?.phone_number || doc.recipient_phone || doc.tenant_phone;
     if (!phone) {
       return res.status(400).json({ error: 'No recipient phone number available for this document' });
     }
 
-    const tenantName = doc.tenant_name || doc.property_name || doc.unit_label || '';
-    const unitText = doc.unit_label ? ` for unit ${doc.unit_label}` : '';
-    const caption = `Hello ${tenantName}, please find attached your ${getDocTypeLabel(doc.doc_type).toLowerCase()}${unitText}.`;
+    const recipientName = doc.recipient_name || doc.tenant_name || doc.property_name || doc.unit_label || '';
+    const unitText = doc.tenant_code && doc.unit_label ? ` for unit ${doc.unit_label}` : '';
+    const caption = `Hello ${recipientName}, please find attached your ${getDocTypeLabel(doc.doc_type).toLowerCase()}${unitText}.`;
 
     // Linked Baileys session delivers local files from your own number —
     // with the honest result either way.
@@ -660,7 +910,13 @@ router.post('/:id/share-whatsapp', async (req, res) => {
       action: 'document_shared_whatsapp',
       entityType: 'document',
       entityId: String(doc.id),
-      details: { doc_number: doc.doc_number, doc_type: doc.doc_type, recipient: phone, wa_status: waStatus },
+      details: {
+        doc_number: doc.doc_number,
+        doc_type: doc.doc_type,
+        recipient_type: doc.recipient_type || 'tenant',
+        recipient: phone,
+        wa_status: waStatus,
+      },
     });
     res.json({ success: true, whatsapp: { status: waStatus, messageId: waMessageId }, phone });
   } catch (err) {

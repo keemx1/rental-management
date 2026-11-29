@@ -247,7 +247,7 @@
               <button type="button" id="logout-btn" class="sidebar-signout">Sign Out</button>
             </div>
           </div>
-          <div class="text-[10px] font-mono text-slate-500 mt-2" id="gehm-version" style="cursor:pointer" title="Open diagnostics">app v110</div>
+          <div class="text-[10px] font-mono text-slate-500 mt-2" id="gehm-version" style="cursor:pointer" title="Open diagnostics">app v111</div>
           <button type="button" id="btn-install-app" class="hidden mt-2 text-[11px] font-semibold text-indigo-300 hover:text-indigo-100">📲 Install App</button>
         </div>
       </div>
@@ -3534,7 +3534,7 @@
               <h3 class="form-label mb-0">Custom Notice — Blank Letterhead</h3>
               <button type="button" class="text-slate-400 hover:text-white text-xl" id="btn-cn-close">&times;</button>
             </div>
-            <p class="text-xs text-slate-500 mb-4">Official letterhead, footer and watermark are automatic. One separate notice is created per tenant and saved under that tenant — nothing is sent until you click Send on each notice.</p>
+            <p class="text-xs text-slate-500 mb-4">Official letterhead, footer and watermark are automatic. Each notice is saved separately in the Documents Hub — nothing is sent until you click Send on that notice.</p>
 
             <div class="mb-3">
               <label class="form-label">Notice For</label>
@@ -3542,6 +3542,8 @@
                 <label class="flex items-center gap-2"><input type="radio" name="cn-recipient-type" value="tenant" checked /> Tenant</label>
                 <label class="flex items-center gap-2"><input type="radio" name="cn-recipient-type" value="unit" /> Unit Number</label>
                 <label class="flex items-center gap-2"><input type="radio" name="cn-recipient-type" value="property" /> Property</label>
+                <label class="flex items-center gap-2"><input type="radio" name="cn-recipient-type" value="landlord" /> Landlord</label>
+                <label class="flex items-center gap-2"><input type="radio" name="cn-recipient-type" value="external" /> External Recipient</label>
               </div>
             </div>
 
@@ -3565,6 +3567,25 @@
                   <label class="flex items-center gap-2"><input type="radio" name="cn-scope" value="specific" /> Specific Tenants / Units</label>
                 </div>
               </div>
+              <div id="cn-landlord-wrap" class="hidden">
+                <label class="form-label">Landlord (saved records)</label>
+                <select id="cn-landlord" class="cyber-input w-full"><option value="">— Select landlord —</option></select>
+              </div>
+              <div id="cn-landlord-scope-wrap" class="hidden">
+                <label class="form-label">Properties Covered</label>
+                <div class="flex flex-wrap gap-4 text-sm text-slate-300 pt-1">
+                  <label class="flex items-center gap-2"><input type="radio" name="cn-landlord-scope" value="all" checked /> All Properties</label>
+                  <label class="flex items-center gap-2"><input type="radio" name="cn-landlord-scope" value="specific" /> One / More Properties</label>
+                </div>
+              </div>
+              <div id="cn-external-wrap" class="hidden">
+                <label class="form-label">Recipient Name</label>
+                <input type="text" id="cn-external-name" class="cyber-input w-full" placeholder="Full name or organisation" />
+              </div>
+              <div id="cn-external-phone-wrap" class="hidden">
+                <label class="form-label">WhatsApp Number</label>
+                <input type="tel" id="cn-external-phone" class="cyber-input w-full" placeholder="e.g. 0712345678 or +254712345678" />
+              </div>
             </div>
 
             <div id="cn-specific-wrap" class="hidden mb-3">
@@ -3572,15 +3593,20 @@
               <div id="cn-specific-list" class="max-h-48 overflow-y-auto border border-slate-700 rounded p-2 grid grid-cols-1 md:grid-cols-2 gap-1 text-sm"></div>
             </div>
 
+            <div id="cn-landlord-properties-wrap" class="hidden mb-3">
+              <label class="form-label">Choose Properties</label>
+              <div id="cn-landlord-property-list" class="max-h-48 overflow-y-auto border border-slate-700 rounded p-2 grid grid-cols-1 md:grid-cols-2 gap-1 text-sm"></div>
+            </div>
+
             <div class="mb-3">
               <label class="form-label">Recipients Review (<span id="cn-review-count">0</span>)</label>
               <div class="border border-slate-700 rounded overflow-hidden">
                 <table class="w-full text-xs">
                   <thead><tr class="bg-slate-800/60 text-slate-400 text-left">
-                    <th class="p-2">Tenant</th><th class="p-2">Unit</th><th class="p-2">Property</th>
+                    <th class="p-2">Recipient</th><th class="p-2">Unit / Scope</th><th class="p-2">Property</th><th class="p-2">Contact</th>
                   </tr></thead>
                   <tbody id="cn-review-body">
-                    <tr><td colspan="3" class="p-2 text-slate-500">No recipients selected</td></tr>
+                    <tr><td colspan="4" class="p-2 text-slate-500">No recipients selected</td></tr>
                   </tbody>
                 </table>
               </div>
@@ -3599,13 +3625,21 @@
             <div class="mb-3">
               <div class="flex items-center justify-between">
                 <label class="form-label mb-0">Notice Content</label>
-                <span class="text-[10px] text-slate-500">Auto per tenant: {{TENANT_NAME}} {{UNIT_NUMBER}} {{PROPERTY_NAME}} {{TODAY}}</span>
+                <span class="text-[10px] text-slate-500">Auto per recipient: {{RECIPIENT_NAME}} {{TENANT_NAME}} {{UNIT_NUMBER}} {{PROPERTY_NAME}} {{PHONE_NUMBER}} {{TODAY}}</span>
               </div>
               <textarea id="cn-body" rows="10" class="cyber-input w-full font-mono text-xs mt-1" placeholder="Write the notice content here..."></textarea>
+            </div>
+            <div id="cn-preview-wrap" class="hidden mb-3">
+              <div class="flex items-center justify-between mb-1">
+                <label class="form-label mb-0">Preview — first recipient</label>
+                <button type="button" id="btn-cn-preview-close" class="text-slate-400 hover:text-white text-xs">Hide preview</button>
+              </div>
+              <iframe id="cn-preview-frame" class="w-full h-96 border border-slate-700 rounded bg-white" title="Custom notice preview"></iframe>
             </div>
             <p id="cn-status" class="text-sm font-mono text-center mb-2"></p>
             <div class="flex flex-wrap justify-end gap-2">
               <button type="button" id="btn-cn-cancel" class="action-btn">Cancel</button>
+              <button type="button" id="btn-cn-preview" class="action-btn">Preview</button>
               <button type="button" id="btn-cn-create" class="qc-btn qc-btn-primary">Create Individual Notices</button>
             </div>
           </div>

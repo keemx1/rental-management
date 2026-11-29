@@ -23,7 +23,16 @@ async function main() {
   const rawCounts = (await query(`
     SELECT
       (SELECT COUNT(*) FROM tenants WHERE status <> 'Vacant')::int AS total,
-      (SELECT COUNT(*) FROM tenants WHERE status = 'Vacant')::int AS vacant,
+      -- Vacant card excludes units under a live RESERVED booking (DASH.vacant
+      -- in store.js); raw status alone would over-count those units.
+      (SELECT COUNT(*) FROM tenants t WHERE t.status = 'Vacant'
+        AND NOT EXISTS (
+          SELECT 1 FROM future_tenancies ft
+          WHERE ft.status = 'RESERVED'
+            AND ft.house_paybill = t.house_paybill_number
+            AND LOWER(TRIM(COALESCE(ft.unit_label, ''))) <> ''
+            AND LOWER(TRIM(COALESCE(ft.unit_label, ''))) = LOWER(TRIM(COALESCE(t.unit_label, t.tenant_code, '')))
+        ))::int AS vacant,
       (SELECT COUNT(*) FROM tenants WHERE status <> 'Vacant'
         AND (arrears > 0 OR (rent_paid_this_month < rent_amount AND rent_due_date < $1::date)))::int AS overdue,
       (SELECT COUNT(*) FROM tenants WHERE status <> 'Vacant'

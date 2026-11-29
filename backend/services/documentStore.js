@@ -122,14 +122,23 @@ async function generatePdfToFile(html, dir, filename, opts = {}) {
       { waitUntil: 'networkidle0' }
     );
     // Print-safe page margins: content never bleeds to the paper edge (most
-    // printers and PDF readers clip full-bleed content).
-    await page.pdf({
+    // printers and PDF readers clip full-bleed content). Long templates can
+    // request a wider footer margin plus a native repeating footer; that is
+    // how official letters reserve real per-page space instead of painting an
+    // opaque fixed footer over flowing text.
+    const pdfOptions = {
       path: pdfPath,
       format: 'A4',
       landscape: !!opts.landscape,
       printBackground: true,
-      margin: { top: '10mm', bottom: '10mm', left: '10mm', right: '10mm' },
-    });
+      margin: opts.margin || { top: '10mm', bottom: '10mm', left: '10mm', right: '10mm' },
+    };
+    if (opts.footerTemplate) {
+      pdfOptions.displayHeaderFooter = true;
+      pdfOptions.headerTemplate = opts.headerTemplate || '<div></div>';
+      pdfOptions.footerTemplate = opts.footerTemplate;
+    }
+    await page.pdf(pdfOptions);
   } finally {
     await browser.close();
   }
@@ -2368,6 +2377,20 @@ async function generateAndStoreEmployeeRentInvoice(rentId) {
 
 // ─── Documents Hub letters (templates) ──────────────────────────────────────
 
+// Native Puppeteer footer for official letters. It is byte-for-byte the same
+// visible footer as letter.html (bars, wording, colours and "Page X of Y"),
+// but Chromium reserves the bottom margin for it on EVERY page. The old
+// position:fixed copy is hidden in print so it can never paint over body text.
+const LETTER_FOOTER_TEMPLATE =
+  '<div style="box-sizing:border-box;width:100%;padding:0 22px 10px 22px;font-family:Roboto,Arial,sans-serif;">' +
+    '<div style="height:3px;width:100%;background:#e31837;position:relative;">' +
+      '<div style="position:absolute;top:3px;left:30%;right:0;height:3px;background:#111;"></div>' +
+    '</div>' +
+    '<div style="text-align:center;font-size:10px;font-weight:700;color:#1a4b8c;line-height:1.25;margin-top:6px;">Gutenberg Elite Home &amp;Property managements</div>' +
+    '<div style="text-align:center;font-size:8px;font-style:italic;color:#666;line-height:1.25;">Find a Home. Leave the managements to Us.</div>' +
+    '<div style="text-align:right;font-size:8px;color:#888;line-height:1.25;">Page <span class="pageNumber"></span> of <span class="totalPages"></span></div>' +
+  '</div>';
+
 function buildLetterHtml({ subject, recipientBlock, dateLine, refNo, bodyHtml, senderName, senderTitle }) {
   // Pre-assigned authorized signature: image marker resolves here and the
   // printed name becomes the holder's (not the generating operator's).
@@ -2396,7 +2419,13 @@ async function generateLetterPdfFile({ docNumber, subject, recipientBlock, bodyH
     refNo: docNumber,
     bodyHtml, senderName, senderTitle,
   });
-  const pdfPath = await generatePdfToFile(html, DOCUMENTS_DIR, filename);
+  // 22 mm bottom margin reserves the repeating official footer on every
+  // page. No body line can be hidden beneath it, regardless of how many pages
+  // a detailed notice spans.
+  const pdfPath = await generatePdfToFile(html, DOCUMENTS_DIR, filename, {
+    margin: { top: '10mm', bottom: '22mm', left: '10mm', right: '10mm' },
+    footerTemplate: LETTER_FOOTER_TEMPLATE,
+  });
   return { file_path: pdfPath, filename };
 }
 

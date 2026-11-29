@@ -777,6 +777,9 @@ export const api = {
   customNotice(body) {
     return request('/documents/letters/custom-notice', { method: 'POST', body: JSON.stringify(body) });
   },
+  customNoticePreview(body) {
+    return request('/documents/letters/custom-notice/preview', { method: 'POST', body: JSON.stringify(body) });
+  },
   generateStatement(tenant_id, mode, period) {
     return request('/statements/generate', {
       method: 'POST',

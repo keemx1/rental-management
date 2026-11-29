@@ -2667,6 +2667,10 @@ async function createDocument({
   status = 'Finalized',
   body_text = null,
   resolved_recipient = null,
+  recipient_type = null,
+  recipient_name = null,
+  recipient_phone = null,
+  recipient_properties = null,
   payment_id = null,
   reuse_invoice_doc = false,
 }) {
@@ -2682,8 +2686,8 @@ async function createDocument({
   }
   const res = await query(
     `INSERT INTO documents
-       (doc_type, doc_number, title, filename, file_path, tenant_code, house_paybill_number, property_name, unit_label, amount, doc_date, template_key, status, body_text, resolved_recipient, payment_id)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+       (doc_type, doc_number, title, filename, file_path, tenant_code, house_paybill_number, property_name, unit_label, amount, doc_date, template_key, status, body_text, resolved_recipient, recipient_type, recipient_name, recipient_phone, recipient_properties, payment_id)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
       RETURNING *`,
     [
       doc_type,
@@ -2701,6 +2705,10 @@ async function createDocument({
       status || 'Finalized',
       body_text || null,
       resolved_recipient || null,
+      recipient_type || null,
+      recipient_name || null,
+      recipient_phone || null,
+      recipient_properties || null,
       payment_id != null ? Number(payment_id) : null,
     ]
   );
@@ -2710,7 +2718,7 @@ async function createDocument({
 async function getDocument(id) {
   const res = await query(
     `SELECT d.*, d.doc_date::text AS doc_date,
-            COALESCE(NULLIF(a.tenant_name, ''), t.name) AS tenant_name,
+            COALESCE(NULLIF(a.tenant_name, ''), t.name, d.recipient_name) AS tenant_name,
             COALESCE(NULLIF(a.phone_number, ''), t.phone_number) AS tenant_phone,
             h.house_name AS house_name
      FROM documents d
@@ -2827,7 +2835,7 @@ async function listDocuments({ doc_type, tenant_code, house_paybill_number, from
     values.push(to);
   }
   if (q) {
-    conditions.push(`(d.title ILIKE $${index} OR d.doc_number ILIKE $${index} OR d.unit_label ILIKE $${index} OR COALESCE(NULLIF(a.tenant_name, ''), t.name, '') ILIKE $${index})`);
+    conditions.push(`(d.title ILIKE $${index} OR d.doc_number ILIKE $${index} OR d.unit_label ILIKE $${index} OR COALESCE(NULLIF(a.tenant_name, ''), t.name, d.recipient_name, '') ILIKE $${index})`);
     values.push(`%${q}%`);
     index++;
   }
@@ -2847,7 +2855,7 @@ async function listDocuments({ doc_type, tenant_code, house_paybill_number, from
 
   const rowsRes = await query(
     `SELECT d.*, d.doc_date::text AS doc_date,
-            COALESCE(NULLIF(a.tenant_name, ''), t.name) AS tenant_name,
+            COALESCE(NULLIF(a.tenant_name, ''), t.name, d.recipient_name) AS tenant_name,
             COALESCE(NULLIF(a.phone_number, ''), t.phone_number) AS tenant_phone,
             h.house_name AS house_name
      FROM documents d

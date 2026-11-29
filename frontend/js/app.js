@@ -13,7 +13,7 @@ import { stagePhoto, stagedMediaFor, markMediaSynced } from './offline-media.js'
 import { detectWaterAnomaly } from './water-anomaly.js';
 import { prepareAgreementFiles } from './agreement-scan.js';
 
- const GEHM_VERSION = 'v110';
+ const GEHM_VERSION = 'v111';
 try { console.log(`[GEHM] app ${GEHM_VERSION} loaded`); } catch (_) {}
 try {
   const vEl = document.getElementById('gehm-version');
@@ -11793,7 +11793,7 @@ document.getElementById('documents-tbody')?.addEventListener('click', async (e) 
     } else if (action === 'share') {
       documentsShareDocId = doc.id;
       const phoneEl = document.getElementById('documents-share-phone');
-      if (phoneEl) phoneEl.value = doc.tenant_phone || '';
+      if (phoneEl) phoneEl.value = doc.recipient_phone || doc.tenant_phone || '';
       const statusEl = document.getElementById('documents-share-status');
       if (statusEl) statusEl.textContent = '';
       const shareModal = document.getElementById('documents-share-modal');
@@ -11843,11 +11843,15 @@ document.getElementById('btn-documents-share-send')?.addEventListener('click', a
 // ─── Documents Hub letter templates (inside the existing hub) ─────────────
 
 // ─── Custom Notice (Blank Letterhead) — inside the existing hub ─────────────
-// Recipient (Tenant / Unit / Property → all or specific tenants) → review →
-// notice date + subject + content → one INDIVIDUAL notice per tenant, saved
-// under that tenant. Nothing is ever auto-sent: Send is per row, by the user.
+// Tenant / Unit / Property → registered tenant records (one notice per tenant).
+// Landlord → saved landlord record + one/more/all of its registered properties
+// (the landlord remains the recipient). External Recipient → manual name +
+// WhatsApp number only, with no tenant/landlord/unit/property record created.
+// Review → notice date + subject + content → separate numbered PDFs. Nothing
+// is ever auto-sent: Send stays a deliberate per-row action in the Documents Hub.
 
 let cnTenants = null;
+let cnLandlords = null;
 
 async function ensureCnTenants() {
   if (cnTenants && cnTenants.length) return cnTenants;
@@ -11857,8 +11861,24 @@ async function ensureCnTenants() {
     name: t.name,
     unit: t.unit_label || t.tenant_code,
     property: t.property_name || '—',
+    phone_number: t.phone_number || '',
   }));
   return cnTenants;
+}
+
+async function ensureCnLandlords(force = false) {
+  if (cnLandlords && !force) return cnLandlords;
+  const { landlords } = await api.listLandlords();
+  cnLandlords = (landlords || []).map((l) => ({
+    id: l.id,
+    name: l.name,
+    phone_number: l.phone || '',
+    properties: (l.properties || []).map((p) => ({
+      paybill_number: p.house_paybill_number || p.paybill_number || p.id,
+      house_name: p.house_name || p.property_name || p.name || '—',
+    })),
+  }));
+  return cnLandlords;
 }
 
 function cnRecipientType() {
@@ -11866,8 +11886,48 @@ function cnRecipientType() {
 }
 
 function cnCurrentSelection() {
-  if (!cnTenants) return [];
   const type = cnRecipientType();
+
+  if (type === 'landlord') {
+    const id = Number(document.getElementById('cn-landlord')?.value || '');
+    if (!Number.isInteger(id) || !cnLandlords) return [];
+    const ll = cnLandlords.find((l) => l.id === id);
+    if (!ll) return [];
+    const scope = document.querySelector('input[name="cn-landlord-scope"]:checked')?.value || 'all';
+    let properties = ll.properties;
+    if (scope === 'specific') {
+      const checked = new Set(
+        [...document.querySelectorAll('#cn-landlord-property-list input:checked')].map((i) => i.value)
+      );
+      properties = properties.filter((p) => checked.has(String(p.paybill_number)));
+    }
+    return [{
+      recipient_type: 'landlord',
+      landlord_id: ll.id,
+      name: ll.name,
+      phone_number: ll.phone_number,
+      unit: scope === 'all' ? 'All properties' : `${properties.length} selected`,
+      property: properties.map((p) => p.house_name).join(', ') || '—',
+      properties,
+      property_paybill_numbers: properties.map((p) => p.paybill_number),
+      property_scope: scope,
+    }];
+  }
+
+  if (type === 'external') {
+    const name = document.getElementById('cn-external-name')?.value.trim() || '';
+    const phone = document.getElementById('cn-external-phone')?.value.trim() || '';
+    if (!name || !phone) return [];
+    return [{
+      recipient_type: 'external',
+      name,
+      phone_number: phone,
+      unit: 'External',
+      property: '—',
+    }];
+  }
+
+  if (!cnTenants) return [];
   if (type === 'tenant') {
     const code = document.getElementById('cn-tenant')?.value;
     return code ? cnTenants.filter((t) => t.tenant_code === code) : [];
@@ -11894,15 +11954,24 @@ function cnRenderReview() {
   if (count) count.textContent = String(sel.length);
   if (!body) return;
   if (!sel.length) {
-    body.innerHTML = '<tr><td colspan="3" class="p-2 text-slate-500">No recipients selected</td></tr>';
+    body.innerHTML = '<tr><td colspan="4" class="p-2 text-slate-500">No recipients selected</td></tr>';
     return;
   }
-  body.innerHTML = sel.map((t) => `
+  body.innerHTML = sel.map((t) => {
+    const safeName = escapeHtml(String(t.name || ''));
+    const label = t.tenant_code
+      ? `${safeName} <span class="text-slate-500 font-mono">(${escapeHtml(t.tenant_code)})</span>`
+      : t.landlord_id
+        ? `${safeName} <span class="text-slate-500 font-mono">(Landlord)</span>`
+        : `${safeName} <span class="text-slate-500 font-mono">(External)</span>`;
+    return `
     <tr class="border-t border-slate-800">
-      <td class="p-2 text-slate-200">${escapeHtml(t.name)} <span class="text-slate-500 font-mono">(${escapeHtml(t.tenant_code)})</span></td>
-      <td class="p-2 font-mono text-slate-300">${escapeHtml(String(t.unit))}</td>
-      <td class="p-2 text-slate-400">${escapeHtml(t.property)}</td>
-    </tr>`).join('');
+      <td class="p-2 text-slate-200">${label}</td>
+      <td class="p-2 font-mono text-slate-300">${escapeHtml(String(t.unit || '—'))}</td>
+      <td class="p-2 text-slate-400">${escapeHtml(String(t.property || '—'))}</td>
+      <td class="p-2 font-mono text-slate-300">${escapeHtml(String(t.phone_number || '—'))}</td>
+    </tr>`;
+  }).join('');
 }
 
 function cnRenderSpecificList() {
@@ -11923,17 +11992,48 @@ function cnRenderSpecificList() {
     </label>`).join('') : '<span class="text-slate-500 p-2">No tenants in this property</span>';
 }
 
+function cnRenderLandlordProperties() {
+  const wrap = document.getElementById('cn-landlord-properties-wrap');
+  const list = document.getElementById('cn-landlord-property-list');
+  const type = cnRecipientType();
+  const scope = document.querySelector('input[name="cn-landlord-scope"]:checked')?.value || 'all';
+  const show = type === 'landlord' && scope === 'specific';
+  if (wrap) wrap.classList.toggle('hidden', !show);
+  if (!show || !list) return;
+  const id = Number(document.getElementById('cn-landlord')?.value || '');
+  const ll = (cnLandlords || []).find((l) => l.id === id);
+  const checked = new Set([...list.querySelectorAll('input:checked')].map((i) => i.value));
+  const properties = ll ? ll.properties : [];
+  list.innerHTML = properties.length ? properties.map((p) => {
+    const value = String(p.paybill_number);
+    return `
+    <label class="flex items-center gap-2 py-0.5">
+      <input type="checkbox" value="${escapeHtml(value)}" ${checked.has(value) ? 'checked' : ''} />
+      <span class="text-slate-300">${escapeHtml(String(p.house_name))}</span>
+    </label>`;
+  }).join('') : '<span class="text-slate-500 p-2">No registered properties for this landlord</span>';
+}
+
 function cnSyncControls() {
   const type = cnRecipientType();
   const tenantWrap = document.getElementById('cn-tenant-wrap');
   const unitWrap = document.getElementById('cn-unit-wrap');
   const propWrap = document.getElementById('cn-property-wrap');
   const scopeWrap = document.getElementById('cn-scope-wrap');
+  const landlordWrap = document.getElementById('cn-landlord-wrap');
+  const landlordScopeWrap = document.getElementById('cn-landlord-scope-wrap');
+  const externalWrap = document.getElementById('cn-external-wrap');
+  const externalPhoneWrap = document.getElementById('cn-external-phone-wrap');
   if (tenantWrap) tenantWrap.classList.toggle('hidden', type !== 'tenant');
   if (unitWrap) unitWrap.classList.toggle('hidden', type !== 'unit');
   if (propWrap) propWrap.classList.toggle('hidden', type !== 'property');
   if (scopeWrap) scopeWrap.classList.toggle('hidden', type !== 'property');
+  if (landlordWrap) landlordWrap.classList.toggle('hidden', type !== 'landlord');
+  if (landlordScopeWrap) landlordScopeWrap.classList.toggle('hidden', type !== 'landlord');
+  if (externalWrap) externalWrap.classList.toggle('hidden', type !== 'external');
+  if (externalPhoneWrap) externalPhoneWrap.classList.toggle('hidden', type !== 'external');
   cnRenderSpecificList();
+  cnRenderLandlordProperties();
   cnRenderReview();
 }
 
@@ -11941,8 +12041,10 @@ async function openCustomNoticeModal() {
   const modal = document.getElementById('custom-notice-modal');
   if (!modal) return;
   modal.classList.remove('hidden');
+  const previewWrap = document.getElementById('cn-preview-wrap');
+  if (previewWrap) previewWrap.classList.add('hidden');
   const status = document.getElementById('cn-status');
-  if (status) { status.textContent = 'Loading tenants…'; status.className = 'text-sm font-mono text-center mb-2 text-amber-400'; }
+  if (status) { status.textContent = 'Loading recipients…'; status.className = 'text-sm font-mono text-center mb-2 text-amber-400'; }
   try {
     const list = await ensureCnTenants();
     const tenantSel = document.getElementById('cn-tenant');
@@ -11962,20 +12064,40 @@ async function openCustomNoticeModal() {
       propSel.innerHTML = '<option value="">— Select property —</option>' +
         props.map((p) => `<option value="${escapeHtml(p)}">${escapeHtml(p)}</option>`).join('');
     }
+    try {
+      const landlords = await ensureCnLandlords(true);
+      const landlordSel = document.getElementById('cn-landlord');
+      if (landlordSel) {
+        landlordSel.innerHTML = '<option value="">— Select landlord —</option>' +
+          landlords.map((l) => `<option value="${escapeHtml(String(l.id))}">${escapeHtml(l.name)}${l.phone_number ? ` — ${escapeHtml(l.phone_number)}` : ''}</option>`).join('');
+      }
+    } catch (landlordErr) {
+      // Tenant/unit/property notices must still work if the landlord list
+      // cannot be loaded; the landlord dropdown simply stays empty.
+      console.warn('[Custom Notice] landlord list unavailable:', landlordErr.message);
+      const landlordSel = document.getElementById('cn-landlord');
+      if (landlordSel) landlordSel.innerHTML = '<option value="">— Landlord list unavailable —</option>';
+    }
     const dateEl = document.getElementById('cn-date');
     if (dateEl) dateEl.value = new Date().toISOString().slice(0, 10);
     const subjEl = document.getElementById('cn-subject');
     const bodyEl = document.getElementById('cn-body');
     if (subjEl) subjEl.value = '';
     if (bodyEl) bodyEl.value = '';
+    ['cn-landlord', 'cn-external-name', 'cn-external-phone'].forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) el.value = '';
+    });
     const typeTenant = document.querySelector('input[name="cn-recipient-type"][value="tenant"]');
     const scopeAll = document.querySelector('input[name="cn-scope"][value="all"]');
+    const landlordScopeAll = document.querySelector('input[name="cn-landlord-scope"][value="all"]');
     if (typeTenant) typeTenant.checked = true;
     if (scopeAll) scopeAll.checked = true;
+    if (landlordScopeAll) landlordScopeAll.checked = true;
     if (status) status.textContent = '';
     cnSyncControls();
   } catch (err) {
-    if (status) { status.textContent = 'Failed to load tenants: ' + err.message; status.className = 'text-sm font-mono text-center mb-2 text-rose-400'; }
+    if (status) { status.textContent = 'Failed to load recipients: ' + err.message; status.className = 'text-sm font-mono text-center mb-2 text-rose-400'; }
   }
 }
 
@@ -11993,14 +12115,43 @@ document.querySelectorAll('input[name="cn-recipient-type"]').forEach((el) => {
 document.querySelectorAll('input[name="cn-scope"]').forEach((el) => {
   el.addEventListener('change', cnSyncControls);
 });
+document.querySelectorAll('input[name="cn-landlord-scope"]').forEach((el) => {
+  el.addEventListener('change', cnSyncControls);
+});
 document.getElementById('cn-tenant')?.addEventListener('change', cnRenderReview);
 document.getElementById('cn-unit')?.addEventListener('change', cnRenderReview);
 document.getElementById('cn-property')?.addEventListener('change', cnSyncControls);
 document.getElementById('cn-specific-list')?.addEventListener('change', cnRenderReview);
+document.getElementById('cn-landlord')?.addEventListener('change', cnSyncControls);
+document.getElementById('cn-landlord-property-list')?.addEventListener('change', cnRenderReview);
+document.getElementById('cn-external-name')?.addEventListener('input', cnRenderReview);
+document.getElementById('cn-external-phone')?.addEventListener('input', cnRenderReview);
 
-document.getElementById('btn-cn-create')?.addEventListener('click', async () => {
-  const btn = document.getElementById('btn-cn-create');
+function cnBuildPayload(sel, type, subject, body, notice_date) {
+  const tenantLike = type === 'tenant' || type === 'unit' || type === 'property';
+  const payload = { recipient_type: type, subject, body, notice_date };
+  if (tenantLike) {
+    // Existing tenant/unit/property shape is deliberately unchanged.
+    payload.tenant_codes = sel.map((t) => t.tenant_code);
+  } else if (type === 'landlord') {
+    payload.recipients = sel.map((t) => ({
+      landlord_id: t.landlord_id,
+      property_scope: t.property_scope,
+      property_paybill_numbers: t.property_paybill_numbers,
+    }));
+  } else {
+    payload.recipients = sel.map((t) => ({
+      name: t.name,
+      phone_number: t.phone_number,
+    }));
+  }
+  return payload;
+}
+
+document.getElementById('btn-cn-preview')?.addEventListener('click', async () => {
+  const btn = document.getElementById('btn-cn-preview');
   const status = document.getElementById('cn-status');
+  const type = cnRecipientType();
   const subject = document.getElementById('cn-subject')?.value.trim() || '';
   const body = document.getElementById('cn-body')?.value || '';
   const notice_date = document.getElementById('cn-date')?.value || '';
@@ -12011,20 +12162,61 @@ document.getElementById('btn-cn-create')?.addEventListener('click', async () => 
   if (!sel.length) return setStatus('Select at least one recipient first.', 'text-amber-400');
   if (!subject) return setStatus('Subject is required.', 'text-amber-400');
   if (!body.trim()) return setStatus('Notice content is required.', 'text-amber-400');
-  if (!confirm(`Create ${sel.length} individual notice${sel.length > 1 ? 's' : ''}? Each is saved separately under its tenant. Nothing will be sent.`)) return;
+  if (btn) btn.disabled = true;
+  setStatus('Rendering preview…', 'text-amber-400');
+  try {
+    const res = await api.customNoticePreview(cnBuildPayload(sel, type, subject, body, notice_date));
+    const frame = document.getElementById('cn-preview-frame');
+    const wrap = document.getElementById('cn-preview-wrap');
+    if (frame) frame.srcdoc = res.html || '';
+    if (wrap) wrap.classList.remove('hidden');
+    setStatus(`Preview ready — showing recipient 1 of ${res.recipient_count || sel.length}. Nothing was saved.`, 'text-green-400');
+  } catch (err) {
+    setStatus('Preview failed: ' + err.message, 'text-rose-400');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+});
+
+document.getElementById('btn-cn-preview-close')?.addEventListener('click', () => {
+  const wrap = document.getElementById('cn-preview-wrap');
+  if (wrap) wrap.classList.add('hidden');
+});
+
+document.getElementById('btn-cn-create')?.addEventListener('click', async () => {
+  const btn = document.getElementById('btn-cn-create');
+  const status = document.getElementById('cn-status');
+  const type = cnRecipientType();
+  const tenantLike = type === 'tenant' || type === 'unit' || type === 'property';
+  const subject = document.getElementById('cn-subject')?.value.trim() || '';
+  const body = document.getElementById('cn-body')?.value || '';
+  const notice_date = document.getElementById('cn-date')?.value || '';
+  const sel = cnCurrentSelection();
+  const setStatus = (text, cls) => {
+    if (status) { status.textContent = text; status.className = `text-sm font-mono text-center mb-2 ${cls}`; }
+  };
+  if (!sel.length) return setStatus('Select at least one recipient first.', 'text-amber-400');
+  if (!subject) return setStatus('Subject is required.', 'text-amber-400');
+  if (!body.trim()) return setStatus('Notice content is required.', 'text-amber-400');
+
+  const target = tenantLike
+    ? `${sel.length} individual notice${sel.length > 1 ? 's' : ''} for the selected tenant${sel.length > 1 ? 's' : ''}`
+    : type === 'landlord'
+      ? 'a notice for the selected landlord'
+      : 'a notice for the external recipient';
+  if (!confirm(`Create ${target}? Each is saved separately in the Documents Hub. Nothing will be sent.`)) return;
   if (btn) btn.disabled = true;
   setStatus(`Creating ${sel.length} notice${sel.length > 1 ? 's' : ''}…`, 'text-amber-400');
   try {
-    const res = await api.customNotice({
-      tenant_codes: sel.map((t) => t.tenant_code),
-      subject, body, notice_date,
-    });
+    const res = await api.customNotice(cnBuildPayload(sel, type, subject, body, notice_date));
     if (res.failed > 0) {
-      const errs = (res.results || []).filter((r) => !r.ok).map((r) => `${r.tenant_code}: ${r.error}`).join('; ');
+      const errs = (res.results || []).filter((r) => !r.ok)
+        .map((r) => `${r.name || r.tenant_code || r.landlord_name || 'recipient'}: ${r.error}`).join('; ');
       setStatus(`Created ${res.created}, failed ${res.failed}. ${errs}`, 'text-amber-400');
     } else {
       setStatus(`Created ${res.created} notice${res.created > 1 ? 's' : ''} — not sent.`, 'text-green-400');
-      showToast(`${res.created} individual notice${res.created > 1 ? 's' : ''} created and saved under each tenant. Nothing was sent — use Send on each notice.`);
+      const saved = tenantLike ? 'under each tenant' : 'in the Documents Hub';
+      showToast(`${res.created} notice${res.created > 1 ? 's' : ''} created and saved ${saved}. Nothing was sent — use Send on each notice.`);
       setTimeout(() => {
         closeCustomNoticeModal();
         ['documents-type', 'documents-tenant', 'documents-q', 'documents-from', 'documents-to'].forEach((id) => {
