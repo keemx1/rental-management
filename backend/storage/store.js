@@ -451,11 +451,13 @@ async function listPayments(filters = {}) {
   let q = `
     SELECT p.*, p.tenant_code AS tenant_id, p.payment_date::text AS payment_date,
            CASE WHEN p.tenancy_id IS NOT NULL
-                THEN COALESCE(NULLIF(a.tenant_name, ''), t.name, p.tenant_code)
+                THEN COALESCE(NULLIF(a.tenant_name, ''), NULLIF(t.name, ''), NULLIF(ta.name, ''), p.tenant_code)
+                WHEN NULLIF(ta.name, '') IS NOT NULL THEN ta.name
                 ELSE t.name END AS tenant_name,
-           t.tenant_code
+           t.tenant_code, p.allocation_tenant_code
     FROM payments p
     LEFT JOIN tenants t ON p.tenant_code = t.tenant_code
+    LEFT JOIN tenants ta ON p.allocation_tenant_code = ta.tenant_code
     LEFT JOIN tenancy_archive a ON a.id = p.tenancy_id
     WHERE (p.tenancy_id IS NULL OR p.status = 'Approved')
   `;
@@ -2129,8 +2131,8 @@ async function getRentPaidUpTo(tenantCode) {
   const paymentsRes = await query(
     `SELECT p.*, p.payment_date::text AS payment_date
        FROM payments p
-      WHERE p.tenant_code = $1 AND p.status = 'Approved'
-        AND (p.tenancy_id IS NULL OR p.allocation_tenant_code = $1)
+      WHERE (p.allocation_tenant_code = $1 OR (p.allocation_tenant_code IS NULL AND p.tenant_code = $1 AND p.tenancy_id IS NULL))
+        AND p.status = 'Approved'
       ORDER BY p.payment_date ASC, p.id ASC`,
     [tenantCode]
   );
@@ -2677,7 +2679,9 @@ async function recordRentLoss(tenantCode, amount, billingPeriod, authorizedBy, r
 
 async function getDepositApplications(tenantCode) {
   const res = await query(
-    `SELECT * FROM deposit_applications WHERE tenant_code = $1 AND tenancy_id IS NULL ORDER BY created_at DESC`,
+    `SELECT * FROM deposit_applications
+       WHERE (allocation_tenant_code = $1 OR (allocation_tenant_code IS NULL AND tenant_code = $1 AND tenancy_id IS NULL))
+       ORDER BY created_at DESC`,
     [tenantCode]
   );
   return res.rows;
@@ -3904,7 +3908,7 @@ async function listOutstandingWaterInvoices(tenantCode, run) {
      FROM water_invoices w
      LEFT JOIN invoice_register ir
        ON ir.invoice_number = w.wtr_number AND ir.invoice_type = 'water'
-     WHERE w.tenant_code = $1 AND w.tenancy_id IS NULL
+     WHERE (w.allocation_tenant_code = $1 OR (w.allocation_tenant_code IS NULL AND w.tenant_code = $1 AND w.tenancy_id IS NULL))
        AND w.status NOT IN ('Paid', 'Void')
        AND (ir.id IS NULL OR COALESCE(ir.voided, false) = false)
        AND ${WATER_ONLY_SQL.replace(/rent_amount/g, 'w.rent_amount').replace(/garbage_fee/g, 'w.garbage_fee').replace(/rent_arrears/g, 'w.rent_arrears').replace(/garbage_arrears/g, 'w.garbage_arrears').replace(/other_arrears/g, 'w.other_arrears')}
@@ -5775,7 +5779,7 @@ async function rolloverBody(executedAt = new Date()) {
 
 async function listPenalties(tenantCode) {
   const res = await query(
-    `SELECT * FROM penalties WHERE tenant_code = $1 AND tenancy_id IS NULL ORDER BY created_at DESC`,
+    `SELECT * FROM penalties WHERE (allocation_tenant_code = $1 OR (allocation_tenant_code IS NULL AND tenant_code = $1 AND tenancy_id IS NULL)) ORDER BY created_at DESC`,
     [tenantCode]
   );
   return res.rows.map(r => ({ ...r, amount: Number(r.amount) }));
@@ -5820,7 +5824,9 @@ async function deletePenalty(id) {
 }
 
 async function getOutstandingPenalties(tenantCode, category, run) {
-  let q = `SELECT COALESCE(SUM(amount), 0) AS total FROM penalties WHERE tenant_code = $1 AND status = 'Pending' AND tenancy_id IS NULL`;
+  let q = `SELECT COALESCE(SUM(amount), 0) AS total FROM penalties
+            WHERE (allocation_tenant_code = $1 OR (allocation_tenant_code IS NULL AND tenant_code = $1 AND tenancy_id IS NULL))
+              AND status = 'Pending'`;
   const params = [tenantCode];
   if (category) {
     params.push(category);
@@ -5831,7 +5837,9 @@ async function getOutstandingPenalties(tenantCode, category, run) {
 }
 
 async function listPendingPenalties(tenantCode, category, run) {
-  let q = `SELECT * FROM penalties WHERE tenant_code = $1 AND status = 'Pending' AND tenancy_id IS NULL`;
+  let q = `SELECT * FROM penalties
+            WHERE (allocation_tenant_code = $1 OR (allocation_tenant_code IS NULL AND tenant_code = $1 AND tenancy_id IS NULL))
+              AND status = 'Pending'`;
   const params = [tenantCode];
   if (category) {
     params.push(category);
@@ -5934,8 +5942,8 @@ async function getTenantStatement(tenantCode, period) {
   const paymentsRes = await query(
     `SELECT p.*, p.payment_date::text AS payment_date
        FROM payments p
-      WHERE p.tenant_code = $1 AND p.status = 'Approved'
-        AND (p.tenancy_id IS NULL OR p.allocation_tenant_code = $1)
+      WHERE (p.allocation_tenant_code = $1 OR (p.allocation_tenant_code IS NULL AND p.tenant_code = $1 AND p.tenancy_id IS NULL))
+        AND p.status = 'Approved'
       ORDER BY p.payment_date ASC, p.id ASC`,
     [tenantCode]
   );
@@ -5966,7 +5974,7 @@ async function getTenantStatement(tenantCode, period) {
     }
   } catch (_) { /* utilizations are additive — never block the statement */ }
   const pens = (await query(
-    `SELECT * FROM penalties WHERE tenant_code = $1 AND tenancy_id IS NULL
+    `SELECT * FROM penalties WHERE (allocation_tenant_code = $1 OR (allocation_tenant_code IS NULL AND tenant_code = $1 AND tenancy_id IS NULL))
       ORDER BY COALESCE(invoice_date, created_at) ASC, id ASC`,
     [tenantCode]
   )).rows;
@@ -5975,7 +5983,7 @@ async function getTenantStatement(tenantCode, period) {
   // periods into the month's charges - exclude them (SS6: 9,300.80 "water"
   // rows that were really Sept rent+garbage+100.80 water).
   const waters = (await query(
-    `SELECT * FROM water_invoices WHERE tenant_code = $1 AND tenancy_id IS NULL
+    `SELECT * FROM water_invoices WHERE (allocation_tenant_code = $1 OR (allocation_tenant_code IS NULL AND tenant_code = $1 AND tenancy_id IS NULL))
       AND ${WATER_ONLY_SQL}
       ORDER BY billing_month ASC, id ASC`,
     [tenantCode]
@@ -9810,7 +9818,8 @@ async function deleteArchive(id) {
 async function getOccupancyHistory(housePaybillNumber) {
   const archiveRes = await query(
     `SELECT id, tenant_code, tenant_name, phone_number, national_id,
-       move_in_date::text AS move_in_date, move_out_date::text AS move_out_date
+       move_in_date::text AS move_in_date, move_out_date::text AS move_out_date,
+       occupancy_status
      FROM tenancy_archive
      WHERE house_paybill_number = $1
      ORDER BY move_in_date ASC NULLS LAST, archived_at ASC`,
@@ -9825,6 +9834,18 @@ async function getOccupancyHistory(housePaybillNumber) {
     [housePaybillNumber]
   );
 
+  // Internal relocations are occupancy history too — the previous unit was
+  // TRANSFERRED, never EXITED. No exit invoice or clearance is involved.
+  const relocationRes = await query(
+    `SELECT tenant_code, tenant_name, phone_number, national_id,
+            previous_move_in_date::text AS move_in_date, effective_date::text AS move_out_date,
+            relocation_ref, destination_tenant_code, previous_occupancy_status
+       FROM tenant_relocations
+      WHERE source_house_paybill = $1
+      ORDER BY effective_date ASC, created_at ASC`,
+    [housePaybillNumber]
+  ).catch(() => ({ rows: [] }));
+
   const byUnit = new Map();
   const add = (unit, entry) => {
     const arr = byUnit.get(unit) || [];
@@ -9833,7 +9854,14 @@ async function getOccupancyHistory(housePaybillNumber) {
   };
 
   for (const a of archiveRes.rows) {
-    add(a.tenant_code, { ...a, status: 'Vacated' });
+    add(a.tenant_code, { ...a, status: a.occupancy_status || 'Vacated' });
+  }
+  for (const r of relocationRes.rows) {
+    add(r.tenant_code, {
+      ...r,
+      status: 'Transferred',
+      occupancy_status: r.previous_occupancy_status || 'TRANSFERRED',
+    });
   }
   for (const c of currentRes.rows) {
     add(c.tenant_code, { ...c, move_out_date: null, status: 'Current' });
@@ -11983,8 +12011,8 @@ async function getOverpaymentConsolidation(tenantCode) {
   const paidUpTo = computeRentPaidUpTo(tenant, await query(
     `SELECT p.*, p.payment_date::text AS payment_date
        FROM payments p
-      WHERE p.tenant_code = $1 AND p.status = 'Approved'
-        AND (p.tenancy_id IS NULL OR p.allocation_tenant_code = $1)
+      WHERE (p.allocation_tenant_code = $1 OR (p.allocation_tenant_code IS NULL AND p.tenant_code = $1 AND p.tenancy_id IS NULL))
+        AND p.status = 'Approved'
       ORDER BY p.payment_date ASC, p.id ASC`,
     [tenantCode]
   ).then((r) => r.rows).catch(() => []));

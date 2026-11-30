@@ -723,6 +723,204 @@ function renderTenantCreditPanel(oc, s = {}) {
   }
 }
 
+// INTERNAL RELOCATION / TRANSFER UNIT — management-controlled, never an exit.
+let _relCtx = null;
+const REL_EXCESS_ACTIONS = [
+  'ALLOCATE TO ADVANCE RENT',
+  'ALLOCATE TO OUTSTANDING RENT',
+  'ALLOCATE TO OTHER APPROVED CHARGES',
+  'RETAIN AS SECURITY DEPOSIT CREDIT',
+  'REFUND TO TENANT',
+  'OTHER MANAGEMENT-APPROVED ADJUSTMENT',
+];
+
+function relSetStatus(msg, isError = false) {
+  const el = document.getElementById('rel-status');
+  el.textContent = msg || '';
+  el.className = `text-sm mb-3 ${isError ? 'text-rose-300' : 'text-emerald-300'}`;
+  el.classList.toggle('hidden', !msg);
+}
+
+function relInvalidatePreview() {
+  if (_relCtx) { _relCtx.preview = null; _relCtx.body = null; }
+  document.getElementById('rel-preview').classList.add('hidden');
+  document.getElementById('btn-rel-confirm').disabled = true;
+}
+
+function relExcessRowHtml() {
+  const opts = REL_EXCESS_ACTIONS.map((a) => `<option value="${a}">${a}</option>`).join('');
+  return `<div class="grid grid-cols-1 md:grid-cols-3 gap-2 items-center" data-rel-excess-row>
+    <select class="cyber-input" data-rel-action>${opts}</select>
+    <input type="number" min="0" step="0.01" class="cyber-input" data-rel-amount placeholder="Amount (KES)" />
+    <button type="button" class="qc-btn" data-rel-remove>Remove</button>
+  </div>`;
+}
+
+function relUpdateExcessPanel() {
+  const newDeposit = Number(document.getElementById('rel-new-deposit').value || 0);
+  const excess = Math.max(0, Number(_relCtx.depositPaid || 0) - newDeposit);
+  const panel = document.getElementById('rel-excess-panel');
+  panel.classList.toggle('hidden', excess <= 0);
+  document.getElementById('rel-excess-remaining').textContent = excess > 0
+    ? `Available excess deposit: ${money(excess)}`
+    : '';
+  const rows = document.getElementById('rel-excess-rows');
+  if (excess > 0 && !rows.children.length) rows.insertAdjacentHTML('beforeend', relExcessRowHtml());
+}
+
+function relCollectBody() {
+  const v = (id) => document.getElementById(id).value;
+  const utilizations = [...document.querySelectorAll('[data-rel-excess-row]')]
+    .map((row) => ({
+      action: row.querySelector('[data-rel-action]').value,
+      amount: Number(row.querySelector('[data-rel-amount]').value || 0),
+    }))
+    .filter((u) => u.amount > 0);
+  return {
+    tenant_id: _relCtx.tenant_id,
+    tenant_code: _relCtx.tenant_code,
+    destination_tenant_code: v('rel-dest'),
+    effective_date: v('rel-effective'),
+    new_rent: Number(v('rel-new-rent') || 0),
+    new_deposit_required: Number(v('rel-new-deposit') || 0),
+    additional_rent_payable: Number(v('rel-add-rent') || 0),
+    additional_deposit_payable: Number(v('rel-add-deposit') || 0),
+    agreed_adjustment: Number(v('rel-adjust') || 0),
+    remarks: v('rel-remarks').trim(),
+    utilizations,
+    management_authorization: v('rel-auth').trim(),
+  };
+}
+
+function renderRelPreview(p) {
+  const row = (label, value) => `<tr><td class="py-1 pr-4 opacity-80">${label}</td><td class="py-1 text-right font-medium">${value}</td></tr>`;
+  const html = `<table class="w-full">
+    ${row('Previous occupancy (' + p.source.tenant_code + ')', 'TRANSFERRED — not exited')}
+    ${row('New unit (' + p.destination.tenant_code + ')', 'OCCUPIED by same tenant')}
+    ${row('Rent', `${money(p.rent.previous)} → ${money(p.rent.new)} (${p.rent.difference >= 0 ? '+' : ''}${money(p.rent.difference)})`)}
+    ${row('Required deposit', `${money(p.deposit.previous_required)} → ${money(p.deposit.new_required)}`)}
+    ${row('Deposit paid (before)', money(p.deposit.previous_paid))}
+    ${row('Excess deposit', money(p.deposit.excess))}
+    ${row('Additional deposit still due', money(p.deposit.shortfall))}
+    ${row('Additional rent payable (recorded)', money(p.payable.additional_rent_payable))}
+    ${row('Agreed financial adjustment', money(p.payable.agreed_adjustment))}
+    ${row('Excess utilised', money(p.balances.excess_utilized))}
+    ${row('Excess refunded', money(p.balances.excess_refunded))}
+    ${row('Excess retained as deposit credit', money(p.balances.excess_retained))}
+    ${row('Excess remaining', money(p.balances.excess_remaining))}
+    ${row('Outstanding balance', `${money(p.balances.outstanding_before)} → ${money(p.balances.outstanding_after)}`)}
+    ${row('Advance rent balance', `${money(p.balances.advance_balance_before)} → ${money(p.balances.advance_balance_after)}`)}
+    ${row('Exit invoice / refund / message', 'None created')}
+  </table>`;
+  const el = document.getElementById('rel-preview');
+  el.innerHTML = html;
+  el.classList.remove('hidden');
+}
+
+async function relPreview() {
+  relSetStatus('');
+  try {
+    const body = relCollectBody();
+    if (!body.destination_tenant_code) throw new Error('Select a vacant destination unit in the same property');
+    if (!body.effective_date) throw new Error('Effective date is required');
+    const { preview } = await api.relocationPreview(body);
+    _relCtx.preview = preview;
+    _relCtx.body = body;
+    _relCtx.idem = `reloc:${body.tenant_id}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`;
+    renderRelPreview(preview);
+    document.getElementById('btn-rel-confirm').disabled = false;
+  } catch (err) {
+    relInvalidatePreview();
+    relSetStatus(err.message, true);
+  }
+}
+
+async function relConfirm() {
+  if (!_relCtx || !_relCtx.preview || !_relCtx.body) return relSetStatus('Preview the financial effect before confirming', true);
+  if (!_relCtx.body.management_authorization) return relSetStatus('Management authorization is required', true);
+  const p = _relCtx.preview;
+  const ok = window.confirm(
+    `CONFIRM INTERNAL RELOCATION\n` +
+    `${p.source.tenant_code} → ${p.destination.tenant_code} (same property)\n` +
+    `THIS IS INTERNAL RELOCATION, NOT TENANT EXIT.\n` +
+    `Rent ${money(p.rent.previous)} → ${money(p.rent.new)}; excess utilised ${money(p.balances.excess_utilized)}.\n` +
+    `Proceed?`
+  );
+  if (!ok) return;
+  const btn = document.getElementById('btn-rel-confirm');
+  btn.disabled = true;
+  try {
+    const { relocation } = await api.relocationExecute({ ..._relCtx.body, confirm: true, idempotency_key: _relCtx.idem });
+    closeRelocationModal();
+    showToast(`Internal relocation recorded: ${relocation.relocation_ref}`, 'success');
+    loadTenantDashboard(relocation.destination_tenant_code);
+  } catch (err) {
+    relSetStatus(err.message, true);
+    btn.disabled = false;
+  }
+}
+
+function closeRelocationModal() {
+  document.getElementById('relocation-modal').classList.add('hidden');
+  _relCtx = null;
+}
+
+async function openRelocationModal(tenant) {
+  _relCtx = {
+    tenant_id: tenant.tenant_id,
+    tenant_code: tenant.tenant_code,
+    depositPaid: Number(tenant.deposit_paid || 0),
+    preview: null,
+    body: null,
+    idem: null,
+  };
+  relSetStatus('');
+  const { units } = await api.relocationAvailableUnits(tenant.tenant_id, tenant.tenant_code);
+  const sel = document.getElementById('rel-dest');
+  sel.innerHTML = units.length
+    ? units.map((u) => `<option value="${u.tenant_code}">${u.tenant_code} — current rent ${money(u.rent_amount)}</option>`).join('')
+    : '<option value="">No vacant unit in this property</option>';
+  document.getElementById('rel-property').textContent = units.length
+    ? `Property: ${tenant.property_name || ''}`
+    : 'No vacant unit available in this property. Relocation is limited to the same property.';
+  document.getElementById('rel-effective').value = new Date().toISOString().slice(0, 10);
+  document.getElementById('rel-new-rent').value = Number(tenant.rent_amount || 0);
+  document.getElementById('rel-new-deposit').value = Number(tenant.deposit_amount || 0);
+  document.getElementById('rel-add-rent').value = 0;
+  document.getElementById('rel-add-deposit').value = 0;
+  document.getElementById('rel-adjust').value = 0;
+  document.getElementById('rel-remarks').value = '';
+  document.getElementById('rel-auth').value = '';
+  document.getElementById('rel-excess-rows').innerHTML = '';
+  document.getElementById('rel-excess-panel').classList.add('hidden');
+  relInvalidatePreview();
+  relUpdateExcessPanel();
+
+  document.getElementById('btn-rel-close').onclick = closeRelocationModal;
+  document.getElementById('btn-rel-cancel').onclick = closeRelocationModal;
+  document.getElementById('btn-rel-preview').onclick = relPreview;
+  document.getElementById('btn-rel-confirm').onclick = relConfirm;
+  document.getElementById('btn-rel-add-excess').onclick = () => {
+    document.getElementById('rel-excess-rows').insertAdjacentHTML('beforeend', relExcessRowHtml());
+    relInvalidatePreview();
+  };
+  document.getElementById('rel-excess-rows').oninput = relInvalidatePreview;
+  document.getElementById('rel-excess-rows').onclick = (e) => {
+    if (e.target.matches('[data-rel-remove]')) {
+      e.target.closest('[data-rel-excess-row]').remove();
+      relInvalidatePreview();
+    }
+  };
+  ['rel-dest', 'rel-effective', 'rel-new-rent', 'rel-add-rent', 'rel-add-deposit', 'rel-adjust', 'rel-remarks', 'rel-auth'].forEach((id) => {
+    document.getElementById(id).oninput = relInvalidatePreview;
+  });
+  document.getElementById('rel-new-deposit').oninput = () => {
+    relUpdateExcessPanel();
+    relInvalidatePreview();
+  };
+  document.getElementById('relocation-modal').classList.remove('hidden');
+}
+
 async function loadTenantDashboard(code) {
   if (!code) return;
 
@@ -1116,6 +1314,13 @@ async function loadTenantDashboard(code) {
         alert('Error: ' + err.message);
       }
     }, { once: true });
+
+    // INTERNAL RELOCATION / TRANSFER UNIT (management only; never an exit)
+    const relocationBtn = document.getElementById('btn-td-transfer-unit');
+    if (relocationBtn) {
+      relocationBtn.classList.toggle('hidden', !isAdmin());
+      relocationBtn.onclick = () => openRelocationModal(tenant).catch((err) => alert('Error: ' + err.message));
+    }
 
     // Penalties
     loadTenantPenalties(tenant.tenant_code);

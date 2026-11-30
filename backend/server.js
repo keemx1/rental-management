@@ -62,6 +62,7 @@ app.use('/api/settings', settingsRoutes);
 app.use('/api/arrangements', arrangementRoutes);
 app.use('/api/users', userRoutes);
 app.use('/api/tenants', tenantRoutes);
+app.use('/api/tenant-relocations', require('./routes/tenantRelocations'));
 app.use('/api/payments', paymentRoutes);
 app.use('/api/dashboard', dashboardRoutes);
 app.use('/api/network', networkRoutes);

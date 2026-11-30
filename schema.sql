@@ -1721,3 +1721,150 @@ BEGIN
       WHERE tenancy_id IS NOT NULL AND cancelled_at IS NULL;
   END IF;
 END $$;
+
+-- ── INTERNAL RELOCATION / TRANSFER UNIT (v118) ────────────────────────────────
+-- A management-controlled transfer of an EXISTING tenant between units of the
+-- same property. It is never an exit, termination or final clearance. The
+-- tenant's immutable tenant_id + tenancy_id move to the destination unit row;
+-- every original financial record keeps its original tenant_code, receipt,
+-- reference and allocation. The relocation and its entries are the permanent
+-- link between the two occupancies.
+CREATE TABLE IF NOT EXISTS tenant_relocations (
+  id SERIAL PRIMARY KEY,
+  relocation_ref VARCHAR(64) UNIQUE NOT NULL,
+  tenant_id VARCHAR(64) NOT NULL,
+  tenancy_id VARCHAR(64) NOT NULL,
+  tenant_code VARCHAR(64) NOT NULL,
+  destination_tenant_code VARCHAR(64) NOT NULL,
+  tenant_name VARCHAR(128) NOT NULL,
+  phone_number VARCHAR(20),
+  national_id VARCHAR(64),
+  source_house_paybill VARCHAR(32),
+  destination_house_paybill VARCHAR(32) NOT NULL,
+  source_property VARCHAR(128),
+  destination_property VARCHAR(128) NOT NULL,
+  source_unit VARCHAR(64) NOT NULL,
+  destination_unit VARCHAR(64) NOT NULL,
+  previous_rent DECIMAL(14, 2) NOT NULL DEFAULT 0,
+  new_rent DECIMAL(14, 2) NOT NULL DEFAULT 0,
+  rent_difference DECIMAL(14, 2) NOT NULL DEFAULT 0,
+  previous_deposit_required DECIMAL(14, 2) NOT NULL DEFAULT 0,
+  new_deposit_required DECIMAL(14, 2) NOT NULL DEFAULT 0,
+  deposit_difference DECIMAL(14, 2) NOT NULL DEFAULT 0,
+  previous_deposit_paid DECIMAL(14, 2) NOT NULL DEFAULT 0,
+  additional_rent_payable DECIMAL(14, 2) NOT NULL DEFAULT 0,
+  additional_deposit_payable DECIMAL(14, 2) NOT NULL DEFAULT 0,
+  agreed_adjustment DECIMAL(14, 2) NOT NULL DEFAULT 0,
+  excess_deposit DECIMAL(14, 2) NOT NULL DEFAULT 0,
+  excess_utilized DECIMAL(14, 2) NOT NULL DEFAULT 0,
+  excess_refunded DECIMAL(14, 2) NOT NULL DEFAULT 0,
+  excess_retained DECIMAL(14, 2) NOT NULL DEFAULT 0,
+  excess_remaining DECIMAL(14, 2) NOT NULL DEFAULT 0,
+  outstanding_before DECIMAL(14, 2) NOT NULL DEFAULT 0,
+  outstanding_after DECIMAL(14, 2) NOT NULL DEFAULT 0,
+  deposit_paid_after DECIMAL(14, 2) NOT NULL DEFAULT 0,
+  advance_balance_before DECIMAL(14, 2) NOT NULL DEFAULT 0,
+  advance_balance_after DECIMAL(14, 2) NOT NULL DEFAULT 0,
+  effective_date DATE NOT NULL,
+  remarks TEXT,
+  management_authorization TEXT,
+  status VARCHAR(32) NOT NULL DEFAULT 'Completed',
+  previous_occupancy_status VARCHAR(32) NOT NULL DEFAULT 'TRANSFERRED',
+  previous_move_in_date DATE NULL,
+  source_archive_id INTEGER NULL,
+  created_by VARCHAR(128),
+  idempotency_key VARCHAR(128) NULL UNIQUE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_relocation_tenant_id ON tenant_relocations (tenant_id);
+CREATE INDEX IF NOT EXISTS idx_relocation_tenancy_id ON tenant_relocations (tenancy_id);
+CREATE INDEX IF NOT EXISTS idx_relocation_source ON tenant_relocations (tenant_code);
+CREATE INDEX IF NOT EXISTS idx_relocation_destination ON tenant_relocations (destination_tenant_code);
+CREATE INDEX IF NOT EXISTS idx_relocation_effective ON tenant_relocations (effective_date DESC);
+
+CREATE TABLE IF NOT EXISTS tenant_relocation_entries (
+  id SERIAL PRIMARY KEY,
+  relocation_id INTEGER NOT NULL REFERENCES tenant_relocations(id) ON DELETE CASCADE,
+  entry_ref VARCHAR(64) UNIQUE NOT NULL,
+  sequence INTEGER NOT NULL,
+  category VARCHAR(64) NOT NULL,
+  action VARCHAR(64) NOT NULL,
+  financial_account VARCHAR(64) NOT NULL,
+  amount DECIMAL(14, 2) NOT NULL DEFAULT 0,
+  direction VARCHAR(16) NOT NULL DEFAULT 'informational'
+    CHECK (direction IN ('charge', 'credit', 'refund', 'retain', 'informational')),
+  opening_outstanding DECIMAL(14, 2) NOT NULL DEFAULT 0,
+  closing_outstanding DECIMAL(14, 2) NOT NULL DEFAULT 0,
+  opening_deposit DECIMAL(14, 2) NOT NULL DEFAULT 0,
+  closing_deposit DECIMAL(14, 2) NOT NULL DEFAULT 0,
+  opening_advance DECIMAL(14, 2) NOT NULL DEFAULT 0,
+  closing_advance DECIMAL(14, 2) NOT NULL DEFAULT 0,
+  previous_excess DECIMAL(14, 2) NOT NULL DEFAULT 0,
+  remaining_excess DECIMAL(14, 2) NOT NULL DEFAULT 0,
+  approved_by VARCHAR(128),
+  notes TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (relocation_id, sequence)
+);
+
+CREATE INDEX IF NOT EXISTS idx_relocation_entries_rel ON tenant_relocation_entries (relocation_id);
+
+-- Live records follow the tenant's immutable identity to the destination unit
+-- through allocation columns. Original tenant_code / receipt / reference /
+-- payment date stay untouched so period-correct reports remain exact.
+DO $$
+DECLARE
+  t TEXT;
+BEGIN
+  FOREACH t IN ARRAY ARRAY[
+    'penalties', 'documents', 'water_invoices', 'tenancy_agreements',
+    'deposit_applications', 'credit_allocations', 'message_logs',
+    'inspections', 'maintenance_charges', 'preexit_inspections'
+  ]
+  LOOP
+    IF NOT EXISTS (
+      SELECT 1 FROM information_schema.columns
+       WHERE table_name = t AND column_name = 'allocation_tenant_code'
+    ) THEN
+      EXECUTE format('ALTER TABLE %I ADD COLUMN allocation_tenant_code VARCHAR(32)', t);
+    END IF;
+    IF NOT EXISTS (
+      SELECT 1 FROM information_schema.columns
+       WHERE table_name = t AND column_name = 'allocation_unit'
+    ) THEN
+      EXECUTE format('ALTER TABLE %I ADD COLUMN allocation_unit VARCHAR(64)', t);
+    END IF;
+    IF NOT EXISTS (
+      SELECT 1 FROM information_schema.columns
+       WHERE table_name = t AND column_name = 'allocation_date'
+    ) THEN
+      EXECUTE format('ALTER TABLE %I ADD COLUMN allocation_date DATE', t);
+    END IF;
+    EXECUTE format('CREATE INDEX IF NOT EXISTS %I ON %I (allocation_tenant_code)', 'idx_' || t || '_alloc_tenant', t);
+  END LOOP;
+
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='tenants' AND column_name='last_relocation_ref') THEN
+    ALTER TABLE tenants ADD COLUMN last_relocation_ref VARCHAR(64) NULL;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='tenants' AND column_name='last_relocation_date') THEN
+    ALTER TABLE tenants ADD COLUMN last_relocation_date DATE NULL;
+  END IF;
+END $$;
+
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='tenancy_archive' AND column_name='occupancy_status') THEN
+    ALTER TABLE tenancy_archive ADD COLUMN occupancy_status VARCHAR(32) NULL;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='tenancy_archive' AND column_name='relocation_ref') THEN
+    ALTER TABLE tenancy_archive ADD COLUMN relocation_ref VARCHAR(64) NULL;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='tenant_relocations' AND column_name='idempotency_key') THEN
+    ALTER TABLE tenant_relocations ADD COLUMN idempotency_key VARCHAR(128) NULL;
+    ALTER TABLE tenant_relocations ADD CONSTRAINT uq_tenant_relocations_idempotency UNIQUE (idempotency_key);
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='tenant_relocations' AND column_name='previous_move_in_date') THEN
+    ALTER TABLE tenant_relocations ADD COLUMN previous_move_in_date DATE NULL;
+  END IF;
+END $$;

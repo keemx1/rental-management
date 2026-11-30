@@ -176,6 +176,19 @@ export const api = {
   markOccupied(id, body) {
     return request(`/tenants/${encodeURIComponent(id)}/occupy`, { method: 'POST', body: JSON.stringify(body) });
   },
+  relocationAvailableUnits(tenantId, tenantCode) {
+    const qs = new URLSearchParams({ tenant_id: tenantId || '', tenant_code: tenantCode || '' });
+    return request(`/tenant-relocations/available-units?${qs}`);
+  },
+  relocationPreview(body) {
+    return request('/tenant-relocations/preview', { method: 'POST', body: JSON.stringify(body) });
+  },
+  relocationExecute(body) {
+    return request('/tenant-relocations/execute', { method: 'POST', body: JSON.stringify(body) });
+  },
+  relocationList(params) {
+    return request(`/tenant-relocations?${new URLSearchParams(params || {})}`);
+  },
   listAgreements(tenantId) {
     return request(`/tenants/${encodeURIComponent(tenantId)}/agreements`);
   },
