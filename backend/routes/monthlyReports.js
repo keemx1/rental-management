@@ -251,10 +251,12 @@ router.post('/:month/enhanced/excel', async (req, res) => {
       r.getCell(7).value = { formula: `SUM(B${n}:F${n})`, result: Number(u.rent_due || 0) };
       r.getCell(7).numFmt = '#,##0.##';
       // Rent Paid = the qualifying amount shown in the drill-down breakdown
-      // (Payment History column Q), plus genuine prior credits. Never counts
-      // a security deposit as rent.
+      // (Payment History column Q), plus signed prior credits / scoped audited
+      // corrections. Never counts a security deposit as rent or rewrites a
+      // stored receipt.
       const priorCredit = Number(u.prior_credit || 0);
-      const paidFormula = `SUMIFS('Payment History'!$Q:$Q,'Payment History'!$A:$A,$A${n})` + (priorCredit > 0 ? `+${priorCredit}` : '');
+      const creditPart = priorCredit > 0 ? `+${priorCredit}` : priorCredit < 0 ? `-${Math.abs(priorCredit)}` : '';
+      const paidFormula = `SUMIFS('Payment History'!$Q:$Q,'Payment History'!$A:$A,$A${n})` + creditPart;
       rentPaidFormulaByRow.set(n, paidFormula);
       r.getCell(8).value = { formula: paidFormula, result: Number(u.rent_paid || 0) };
       r.getCell(8).numFmt = '#,##0.##';
@@ -464,11 +466,22 @@ router.post('/:month/enhanced/excel', async (req, res) => {
         r.getCell(8).numFmt = '#,##0.##';
         if (!breakdownAnchorByIndex.has(unitIndex)) breakdownAnchorByIndex.set(unitIndex, r.number);
       }
+      // Signed prior credits are posted as explicit breakdown rows: a genuine
+      // advance is positive, while an evidence-gated removal of a false opening
+      // credit is negative. The rows therefore sum to the effective Rent Paid
+      // shown in column H, and every adjustment remains auditable.
       const priorCredit = Number(u.prior_credit || 0);
-      if (priorCredit > 0) {
+      if (Math.abs(priorCredit) > 0.005) {
+        const isCredit = priorCredit > 0;
+        const evidence = isCredit ? 'BALANCE B/F CREDIT'
+          : (u.final_outstanding_context?.adjustments || [])
+            .map((a) => a.receipt_number || a.reason || a.kind).filter(Boolean).join(' / ')
+            || 'AUDITED CREDIT ADJUSTMENT';
         const r = ws.addRow([
-          u.unit_number, u.tenant_name, 'Prior period', 'BALANCE B/F CREDIT', '-',
-          'Advance / credit', priorCredit, priorCredit, '', month,
+          u.unit_number, u.tenant_name,
+          isCredit ? 'Prior period' : 'Audited adjustment',
+          evidence, '-', isCredit ? 'Advance / credit' : 'Audit adjustment',
+          priorCredit, priorCredit, '', month,
           '', '', '', '', '', '', '',
         ]);
         breakdownLastRow = r.number;
@@ -483,7 +496,8 @@ router.post('/:month/enhanced/excel', async (req, res) => {
     }
     const breakdownTotal = ws.addRow([
       'TOTAL', '', '', '', '', '',
-      { formula: `SUM(G${breakdownFirstRow}:G${breakdownLastRow})`, result: Number(data.summary.total_rent_paid || 0) },
+      { formula: `SUM(G${breakdownFirstRow}:G${breakdownLastRow})`,
+        result: Number(data.summary.total_rent_paid || 0) },
       null, '', '', '', '', '', '', '', '', '',
     ]);
     breakdownTotal.font = { bold: true, size: 9 };

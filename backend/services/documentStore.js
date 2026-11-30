@@ -371,7 +371,7 @@ function nextRentDue(tenant, allocation) {
   return `${now.getDate()} ${now.toLocaleDateString('en-GB', { month: 'long', year: 'numeric' })}`;
 }
 
-function buildReceiptHtml(tenant, payment, allocation, creditSummary = null) {
+function buildReceiptHtml(tenant, payment, allocation, creditSummary = null, finalBalanceOverride = null) {
   // AMOUNT PAID is STRICTLY this transaction's own amount, as stored on the
   // original payment row. No historical receipt, running total or accumulated
   // overpayment may contribute to this figure.
@@ -414,7 +414,7 @@ function buildReceiptHtml(tenant, payment, allocation, creditSummary = null) {
     payment_status: payment?.status || 'Approved',
     mpesa_reference: mpesaRef,
     allocation_section_html: allocationSectionHtml,
-    remaining_balance: KES(allocation?.remainingBalance ?? 0),
+    remaining_balance: KES(finalBalanceOverride != null ? finalBalanceOverride : (allocation?.remainingBalance ?? 0)),
     overpayment: KES(allocation?.overpayment ?? 0),
     next_due: nextRentDue(tenant, allocation),
     overpayment_summary_html: buildAccumulatedOverpaymentHtml(payment, allocation, creditSummary),
@@ -579,9 +579,10 @@ async function generateAndStoreReceipt(tenant, payment, allocation, creditSummar
         tenant?.tenant_code || tenant?.id
       ).catch(() => null);
     const overpaymentReceipt = isOverpaymentReceipt(payment, allocation);
+    const finalBalance = await store.getReceiptFinalBalance(tenant, payment, allocation).catch(() => null);
     const html = overpaymentReceipt
-      ? await buildOverpaymentReceiptHtml(tenant, payment, allocation, creditSummary)
-      : buildReceiptHtml(tenant, payment, allocation, creditSummary);
+      ? await buildOverpaymentReceiptHtml(tenant, payment, allocation, creditSummary, finalBalance)
+      : buildReceiptHtml(tenant, payment, allocation, creditSummary, finalBalance);
     // Regeneration keeps the ORIGINAL filename too — receipt identity is never
     // rewritten by a later template/document improvement.
     const existing = await store.findReceiptDocument(payment?.id);
@@ -687,9 +688,10 @@ async function generateResolutionReceipt(tenant, payment, resolution) {
       tenant?.tenant_code || tenant?.id
     ).catch(() => null);
     const overpaymentReceipt = isOverpaymentReceipt(payment, allocation);
+    const finalBalance = await store.getReceiptFinalBalance(tenant, payment, allocation).catch(() => null);
     const html = overpaymentReceipt
       ? await buildOverpaymentReceiptHtml(tenant, payment, allocation, creditSummary)
-      : buildReceiptHtml(tenant, payment, allocation, creditSummary);
+      : buildReceiptHtml(tenant, payment, allocation, creditSummary, finalBalance);
     const existing = await store.findReceiptDocument(payment.id);
     const filename = existing?.filename || receiptDocumentName({
       receiptNo: payment?.receipt_number,

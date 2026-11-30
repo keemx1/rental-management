@@ -1030,9 +1030,11 @@ router.post('/approve-from-message', async (req, res) => {
 
     const isOnboarding = !!(approved.allocation && approved.allocation.onboarding);
     const paidUpToForMessage = await store.getRentPaidUpTo(approved.tenant.tenant_code).catch(() => null);
+    const finalContextForMessage = await store
+      .getReceiptFinalContext(approved.tenant, approved.payment, approved.allocation).catch(() => null);
     const generated_message = isOnboarding
       ? buildNewTenancyConfirmation(approved.tenant, approved.payment, approved.allocation)
-      : buildPaymentConfirmation(approved.tenant, approved.payment, approved.allocation, paidUpToForMessage);
+      : buildPaymentConfirmation(approved.tenant, approved.payment, approved.allocation, paidUpToForMessage, finalContextForMessage);
 
     // Awaited (bounded) — the response carries the real delivery status.
     const [waResult, receiptDoc] = await Promise.all([
@@ -1172,9 +1174,11 @@ router.post('/approve-cash-pesalink', async (req, res) => {
 
     const isOnboarding = !!(approved.allocation && approved.allocation.onboarding);
     const paidUpToForMessage = await store.getRentPaidUpTo(approved.tenant.tenant_code).catch(() => null);
+    const finalContextForMessage = await store
+      .getReceiptFinalContext(approved.tenant, approved.payment, approved.allocation).catch(() => null);
     const generated_message = isOnboarding
       ? buildNewTenancyConfirmation(approved.tenant, approved.payment, approved.allocation)
-      : buildPaymentConfirmation(approved.tenant, approved.payment, approved.allocation, paidUpToForMessage);
+      : buildPaymentConfirmation(approved.tenant, approved.payment, approved.allocation, paidUpToForMessage, finalContextForMessage);
 
     // Awaited (bounded) — the response carries the real delivery status.
     const [waCash, receiptDoc] = await Promise.all([

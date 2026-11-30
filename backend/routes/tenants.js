@@ -610,7 +610,13 @@ router.get('/:id/profile', async (req, res) => {
     const waterChargePaid = Number(tenant.water_charge_paid || 0);
     const waterShortfall = Math.max(0, waterChargeAmount - waterChargePaid);
     const depositShortfall = Math.max(0, depositAmount - depositPaid);
-    const balance = arrears + remainingRentForMonth + penaltiesOutstanding + garbageShortfall + waterShortfall;
+    const baseBalance = arrears + remainingRentForMonth + penaltiesOutstanding + garbageShortfall + waterShortfall;
+    const profilePeriod = String(req.query.period || new Date().toISOString().slice(0, 7)).slice(0, 7);
+    const finalContext = await store.getFinalOutstandingContext(tenant, {
+      period: profilePeriod,
+      penalties: penaltiesOutstanding,
+    });
+    const balance = finalContext ? finalContext.final_outstanding : baseBalance;
 
     const currentMonth = new Date().toISOString().slice(0, 7);
     const currentMonthPaid = approvedRentPayments
@@ -618,7 +624,9 @@ router.get('/:id/profile', async (req, res) => {
       .reduce((sum, p) => sum + Number(p.amount), 0);
 
     let paymentStatus = 'Not Paid';
-    if (rentPaidThisMonth >= rentAmount && rentAmount > 0) paymentStatus = 'Fully Paid';
+    if (finalContext?.status === 'PAID') paymentStatus = 'Fully Paid';
+    else if (finalContext?.status === 'PARTIAL') paymentStatus = 'Partial';
+    else if (rentPaidThisMonth >= rentAmount && rentAmount > 0) paymentStatus = 'Fully Paid';
     else if (rentPaidThisMonth > 0) paymentStatus = 'Partial';
     else if (arrears > 0) paymentStatus = 'Arrears';
     const paymentPercent = rentAmount > 0 ? Math.round((rentPaidThisMonth / rentAmount) * 100) : 0;
@@ -640,8 +648,11 @@ router.get('/:id/profile', async (req, res) => {
       pendingAmount,
       summary: {
         payment_status: paymentStatus,
+        balance_status: finalContext?.status || null,
         payment_percent: paymentPercent,
         balance,
+        balance_before_correction: baseBalance,
+        final_outstanding_context: finalContext,
         arrears,
         rent_amount: rentAmount,
         rent_paid_this_month: rentPaidThisMonth,

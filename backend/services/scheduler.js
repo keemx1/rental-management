@@ -85,6 +85,7 @@ async function runMonthlyInitialReminderJob({ nextRetryLabel } = {}) {
   console.log('[Cron] Running monthly rent reminder scan...');
   try {
     const allTenants = await store.listTenants({ status: 'Active' });
+    const corrections = await store.getFinalOutstandingCorrections(month);
     const tenants = allTenants.filter((t) => {
       const paid = Number(t.rent_paid_this_month || 0);
       const due = Number(t.rent_amount || 0);
@@ -94,7 +95,9 @@ async function runMonthlyInitialReminderJob({ nextRetryLabel } = {}) {
       const day = marker ? (Number(marker.slice(8, 10)) || 1) : 1;
       const advanceCovered = !!prefix && (billingMonth < prefix || (billingMonth === prefix && day <= 1));
       const credits = Number(t.advance_rent_balance || 0) + Number(t.credit_balance || 0);
-      const outstanding = Number(t.arrears || 0) + (advanceCovered ? 0 : Math.max(0, due - paid)) - credits;
+      const legacyOutstanding = Number(t.arrears || 0) + (advanceCovered ? 0 : Math.max(0, due - paid)) - credits;
+      const ctx = t.tenant_code ? corrections.get(t.tenant_code) : null;
+      const outstanding = ctx && ctx.status ? ctx.final_outstanding : legacyOutstanding;
       return outstanding > 0;
     });
     let sent = 0;

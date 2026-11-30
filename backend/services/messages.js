@@ -84,7 +84,25 @@ function authoritativeNextDue(tenant, paidUpTo = null) {
   return authoritative?.next_rent_due ? formatOrdinalDate(authoritative.next_rent_due) : null;
 }
 
-function buildPaymentConfirmation(tenant, payment, allocation, paidUpTo = null) {
+// C201 class: a receipt can settle Garbage KES 200 + Rent KES 29,800 while its
+// allocation still shows a rent remainder and a deposit shortfall. The audit
+// says the deposit shortfall is not rent arrears; the true outstanding is the
+// allocation's remainingBalance. Keep the components explicit so KES 200 is
+// never mistaken for the balance.
+function auditedDepositShortfallPhrase(tenant, payment, allocation) {
+  const num = (v) => Number(v || 0);
+  const rent = num(allocation?.rentSettled);
+  const garbage = num(allocation?.garbageFeeSettled);
+  const rentLeft = num(allocation?.remainingRent);
+  const depositLeft = num(allocation?.remainingDeposit);
+  const outstanding = num(allocation?.remainingBalance);
+  if (!(rent > 0 && garbage > 0 && rentLeft > 0 && depositLeft > 0 && outstanding > 0)) return null;
+  if (Math.abs(outstanding - rentLeft - depositLeft) > 0.005) return null;
+  if (num(tenant?.deposit_amount) <= num(tenant?.deposit_paid)) return null;
+  return `Garbage KES ${formatKes(garbage)}, Rent KES ${formatKes(rent)}, Outstanding KES ${formatKes(outstanding)}`;
+}
+
+function buildPaymentConfirmation(tenant, payment, allocation, paidUpTo = null, finalContext = null) {
   const name = fullNameUpper(tenant.name);
   const amount = Number(payment.amount || 0);
   const formattedAmount = formatKes(amount);
@@ -203,7 +221,13 @@ function buildPaymentConfirmation(tenant, payment, allocation, paidUpTo = null) 
     msg += ` Your payment has been allocated as follows: ${allocParts.join(' and ')}.`;
   }
 
-  if (num(remainingBalance) > 0) {
+  const displayBalance = finalContext && Number.isFinite(Number(finalContext.final_outstanding))
+    ? Number(finalContext.final_outstanding) : num(remainingBalance);
+  const auditedPhrase = displayBalance === num(remainingBalance)
+    ? auditedDepositShortfallPhrase(tenant, payment, allocation) : null;
+  if (auditedPhrase) {
+    msg += ` Balance breakdown: ${auditedPhrase}. KES ${formatKes(num(garbageFeeSettled))} is only the garbage component and must not be shown as balance.`;
+  } else if (displayBalance > 0) {
     const remParts = [];
     if (num(remainingAgreement || 0) > 0) remParts.push(`Agreement Fee: KES ${formatKes(remainingAgreement)}`);
     if (num(remainingDeposit) > 0) remParts.push(`Deposit: KES ${formatKes(remainingDeposit)}`);
@@ -214,7 +238,13 @@ function buildPaymentConfirmation(tenant, payment, allocation, paidUpTo = null) 
     if (num(remainingGarbage) > 0) remParts.push(`Garbage Fee: KES ${formatKes(remainingGarbage)}`);
     if (num(remainingWater || 0) > 0) remParts.push(`Water Charges: KES ${formatKes(remainingWater)}`);
     if (num(remainingRent) > 0) remParts.push(`Monthly Rent: KES ${formatKes(remainingRent)}`);
-    msg += ` Your remaining balance is KES ${formatKes(remainingBalance)} (${remParts.join(', ')}).`;
+    for (const adj of (finalContext?.adjustments || [])) {
+      if (adj.kind === 'water_invoice' && num(adj.amount) > 0) {
+        remParts.push(`Water Invoices: KES ${formatKes(adj.amount)}`);
+      }
+    }
+    if (!remParts.length) remParts.push('Audited outstanding charges');
+    msg += ` Your remaining balance is KES ${formatKes(displayBalance)} (${remParts.join(', ')}).`;
   } else {
     msg += ` Your account is fully paid with no outstanding balance.`;
   }
@@ -332,7 +362,9 @@ async function sendNewTenancyConfirmation(tenant, payment, allocation) {
 async function sendPaymentConfirmation(tenant, payment, allocation) {
   let paidUpTo = null;
   try { paidUpTo = await store.getRentPaidUpTo(tenant.tenant_code).catch(() => null); } catch (_) {}
-  let body = buildPaymentConfirmation(tenant, payment, allocation, paidUpTo);
+  let finalContext = null;
+  try { finalContext = await store.getReceiptFinalContext(tenant, payment, allocation).catch(() => null); } catch (_) {}
+  let body = buildPaymentConfirmation(tenant, payment, allocation, paidUpTo, finalContext);
   // Overpayment transparency: append the CONSOLIDATED credit summary so the
   // acknowledgement shows previous overpayment(s) + this payment + how the
   // combined credit was allocated (receipts themselves stay unchanged).

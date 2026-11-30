@@ -68,11 +68,16 @@ async function main() {
   assert('garbage', m.revenue.arrears_breakdown.garbage, Number(rawFinancials.garbage));
   assert('water', m.revenue.arrears_breakdown.water, Number(rawFinancials.water));
   const expectedTotal = Number(rawFinancials.arrears_bf) + Number(rawFinancials.unpaid_rent) + Number(rawFinancials.penalties) + Number(rawFinancials.garbage) + Number(rawFinancials.water);
-  assert('total_arrears = components', m.revenue.total_arrears, expectedTotal);
+  // Raw SQL still proves the untouched register components; the card adds
+  // evidence-gated scoped corrections on read (no payment/allocation rewrite).
+  assert('total_arrears_before_correction = components', m.revenue.total_arrears_before_correction, expectedTotal);
+  assert('total_arrears = components + corrections', m.revenue.total_arrears, expectedTotal + Number(m.revenue.correction_adjustment));
   assert('progress expected', m.collection.expected, Number(rawFinancials.expected));
   assert('progress collected', m.collection.collected, Number(rawFinancials.collected));
-  assert('progress outstanding', m.collection.outstanding, Number(rawFinancials.expected) - Number(rawFinancials.collected));
-  assert('progress invariant collected+outstanding=expected', m.collection.collected + m.collection.outstanding, m.collection.expected);
+  assert('progress outstanding before correction', m.collection.outstanding_before_correction, Number(rawFinancials.expected) - Number(rawFinancials.collected));
+  assert('progress outstanding = before + corrections', m.collection.outstanding,
+    Number(m.collection.outstanding_before_correction) + Number(m.collection.correction_adjustment));
+  assert('progress invariant collected+before=expected', m.collection.collected + m.collection.outstanding_before_correction, m.collection.expected);
   const pct = Number(rawFinancials.expected) > 0 ? Math.round((Number(rawFinancials.collected) / Number(rawFinancials.expected)) * 1000) / 10 : 0;
   assert('progress percent', m.collection.percent, pct);
 
@@ -88,24 +93,30 @@ async function main() {
   assert('pending: amount sums', m.revenue.pending_amount, d.pending.totals.pending_amount);
   assert('revenue: card == row sum', m.revenue.revenue_mtd, d.revenue.totals.total);
   assert('arrears: card == row sum', m.revenue.total_arrears, d.arrears.totals.outstanding);
-  assert('arrears: breakdown sums', m.revenue.total_arrears,
-    d.arrears.totals.arrears_bf + d.arrears.totals.unpaid_rent + d.arrears.totals.penalties + d.arrears.totals.garbage + d.arrears.totals.water);
+  assert('arrears: breakdown + row corrections == card', m.revenue.total_arrears,
+    d.arrears.totals.arrears_bf + d.arrears.totals.unpaid_rent + d.arrears.totals.penalties +
+    d.arrears.totals.garbage + d.arrears.totals.water + d.arrears.totals.corrections);
   assert('progress: card expected == row sum', m.collection.expected, d.progress.totals.expected);
   assert('progress: card collected == row sum', m.collection.collected, d.progress.totals.collected);
   assert('progress: card outstanding == row sum', m.collection.outstanding, d.progress.totals.outstanding);
+  assert('progress: row before + corrections == row final', d.progress.totals.outstanding,
+    d.progress.totals.outstanding_before_correction + d.progress.totals.correction_adjustment);
   assert('progress: card percent == row percent', m.collection.percent, d.progress.totals.percent);
 
   // ---- sample rows against tenant profile balance (SS7 = William) ----
   const williamArrears = d.arrears.rows.find((r) => r.tenant_code === 'SS7');
   if (williamArrears) {
+    const tenant = await store.getTenant('SS7');
+    const penalties = await store.getOutstandingPenalties('SS7');
     const p = (await query(`
       SELECT t.arrears,
         GREATEST(0, t.rent_amount - t.rent_paid_this_month) AS unpaid,
-        (SELECT COALESCE(SUM(amount),0) FROM penalties WHERE tenant_code = t.tenant_code AND status = 'Pending') AS pen,
         GREATEST(0, t.garbage_fee_amount - t.garbage_fee_paid) AS garbage,
         GREATEST(0, t.water_charge_amount - t.water_charge_paid) AS water
       FROM tenants t WHERE t.tenant_code = 'SS7'`)).rows[0];
-    const bal = Number(p.arrears) + Number(p.unpaid) + Number(p.pen) + Number(p.garbage) + Number(p.water);
+    const base = Number(p.arrears) + Number(p.unpaid) + Number(penalties) + Number(p.garbage) + Number(p.water);
+    const ctx = await store.getFinalOutstandingContext(tenant, { period: today.slice(0, 7), penalties });
+    const bal = ctx ? ctx.final_outstanding : base;
     assert('SS7 drilldown balance == profile formula', williamArrears.outstanding_balance, bal);
   } else {
     console.log('SKIP  SS7 not in arrears drilldown (fully settled)');
@@ -128,8 +139,16 @@ async function main() {
   const outside = d.revenue.rows.filter((r) => String(r.payment_date).slice(0, 10) < monthStart);
   assert('revenue rows all within month', outside.length, 0);
 
-  // ---- due7 rows all unpaid & within window ----
-  const badDue7 = d.due7.rows.filter((r) => Number(r.amount_due) <= 0 || r.rent_due_date < today);
+  // ---- due7 rows all unpaid & within window (cash shortfall may be fully
+  // cleared by an evidence-gated scoped correction, e.g. EX304 December rent) ----
+  const badDue7 = d.due7.rows.filter((r) => {
+    const due = String(r.rent_due_date).slice(0, 10);
+    return Number(r.amount_due_before_correction) <= 0 || due < today || due > (() => {
+      const end = new Date(today + 'T12:00:00Z');
+      end.setUTCDate(end.getUTCDate() + 7);
+      return end.toISOString().slice(0, 10);
+    })();
+  });
   assert('due7 rows unpaid & in window', badDue7.length, 0);
 
   // ---- every overdue row really satisfies the predicate ----

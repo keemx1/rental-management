@@ -13,7 +13,7 @@ import { stagePhoto, stagedMediaFor, markMediaSynced } from './offline-media.js'
 import { detectWaterAnomaly } from './water-anomaly.js';
 import { prepareAgreementFiles } from './agreement-scan.js';
 
- const GEHM_VERSION = 'v116';
+ const GEHM_VERSION = 'v117';
 try { console.log(`[GEHM] app ${GEHM_VERSION} loaded`); } catch (_) {}
 try {
   const vEl = document.getElementById('gehm-version');
@@ -3609,10 +3609,33 @@ async function openMessageModal(tenantId) {
       );
       const rentOutstanding = Math.max(0, rentDueFull - effectivePaid - creditsApplied);
 
-      const garbageFee = Number(summary?.garbage_fee_shortfall ?? 0);
-      const otherCharges = Number(summary?.penalties_outstanding ?? 0)
+      let garbageFee = Number(summary?.garbage_fee_shortfall ?? 0);
+      let otherCharges = Number(summary?.penalties_outstanding ?? 0)
         + Number(summary?.water_charge_shortfall ?? 0);
-      const totalOutstanding = prevArrears + rentOutstanding + garbageFee + otherCharges;
+      let totalOutstanding = prevArrears + rentOutstanding + garbageFee + otherCharges;
+      // The profile's evidence-gated balance is authoritative. Keep the
+      // printed lines summing to it: water invoices/deposit shortfalls lift
+      // "Other Charges", while audited credits reduce the line items instead
+      // of leaving a total that no longer matches the breakdown.
+      const profileBalance = Number(summary?.balance);
+      if (Number.isFinite(profileBalance) && Math.abs(profileBalance - totalOutstanding) > 0.005) {
+        const delta = profileBalance - totalOutstanding;
+        if (delta > 0) {
+          otherCharges = Number((otherCharges + delta).toFixed(2));
+        } else {
+          let remaining = -delta;
+          for (const key of ['otherCharges', 'garbageFee', 'rentOutstanding', 'prevArrears']) {
+            const applied = Math.min(Number(({ otherCharges, garbageFee, rentOutstanding, prevArrears })[key] || 0), remaining);
+            if (key === 'otherCharges') otherCharges = Number((otherCharges - applied).toFixed(2));
+            if (key === 'garbageFee') garbageFee = Number((garbageFee - applied).toFixed(2));
+            if (key === 'rentOutstanding') rentOutstanding = Number((rentOutstanding - applied).toFixed(2));
+            if (key === 'prevArrears') prevArrears = Number((prevArrears - applied).toFixed(2));
+            remaining = Number((remaining - applied).toFixed(2));
+            if (remaining <= 0) break;
+          }
+        }
+        totalOutstanding = profileBalance;
+      }
       const vars = {
         client_name: t.name || '',
         tenant_code: t.tenant_code || '',
@@ -3628,6 +3651,8 @@ async function openMessageModal(tenantId) {
         payments_received: money(Math.min(rentDueFull, effectivePaid + creditsApplied)),
         garbage_fee: money(garbageFee),
         other_charges: money(otherCharges),
+        outstanding_balance: money(totalOutstanding),
+        remaining_balance: money(totalOutstanding),
         total_outstanding_balance: money(totalOutstanding),
       };
 

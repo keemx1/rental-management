@@ -162,7 +162,7 @@ async function resolveLetterData(templateKey, tenantCode, values = {}, user = nu
   const garbageBalance = Math.max(0, Number((tenant && tenant.garbage_fee_amount) || 0) - Number((tenant && tenant.garbage_fee_paid) || 0));
   const waterBalance = Math.max(0, Number((tenant && tenant.water_charge_amount) || 0) - Number((tenant && tenant.water_charge_paid) || 0));
   const rentShortfall = Math.max(0, Number((tenant && tenant.rent_amount) || 0) - Number((tenant && tenant.rent_paid_this_month) || 0));
-  const outstandingBalance = arrears + rentShortfall + garbageBalance + waterBalance;
+  let outstandingBalance = arrears + rentShortfall + garbageBalance + waterBalance;
   // Latest approved payment (for receipts/references in letters). Read-only.
   let lastPayment = null;
   if (tenant && tenant.tenant_code) {
@@ -183,6 +183,16 @@ async function resolveLetterData(templateKey, tenantCode, values = {}, user = nu
   if (tenant && tenant.tenant_code) {
     try { penaltyTotal = await store.getOutstandingPenalties(tenant.tenant_code, null); }
     catch (_) { penaltyTotal = 0; }
+  }
+  // Scoped receipt/audit corrections feed letters too. Only an evidence-backed
+  // context overrides the tenant-counter default; ordinary tenants keep the
+  // established letter arithmetic unchanged.
+  if (tenant && tenant.tenant_code && v.outstanding_balance == null) {
+    try {
+      const period = String(v.rent_period || '').slice(0, 7) || new Date().toISOString().slice(0, 7);
+      const ctx = await store.getFinalOutstandingContext(tenant, { period, penalties: penaltyTotal });
+      if (ctx && ctx.status) outstandingBalance = ctx.final_outstanding;
+    } catch (_) { /* preserve the existing letter figure */ }
   }
   const data = {
     tenant_name: v.tenant_name || t('name') || '',
@@ -385,6 +395,7 @@ async function resolveLetterData(templateKey, tenantCode, values = {}, user = nu
       arrears_amount: Number(v.arrears_amount ?? arrears) || 0,
       garbage_balance: Number(v.garbage_balance ?? garbageBalance) || 0,
       water_balance: Number(v.water_balance ?? waterBalance) || 0,
+      outstanding_balance: Number(v.outstanding_balance ?? outstandingBalance) || 0,
       move_in_date: v.move_in_date || (tenant ? tenant.move_in_date : '') || '',
       rent_due_date: v.rent_due_date || (tenant ? tenant.rent_due_date : '') || '',
     },

@@ -1295,9 +1295,17 @@ async function managementReconciled(tenantCode) {
 // Signed tenant counters describe the CURRENT rent cycle only. Applying them
 // to a past or future statement would project today's rent_paid/advance onto
 // a month it does not belong to (EX304's December credit is the live example).
+function periodKeyOf(value) {
+  if (!value) return '';
+  if (value instanceof Date && !Number.isNaN(value.getTime())) return value.toISOString().slice(0, 7);
+  const s = String(value);
+  const match = s.match(/^(\d{4})-(\d{2})/);
+  return match ? `${match[1]}-${match[2]}` : '';
+}
+
 function authoritativeCountersApply(tenant, period) {
-  const cycle = tenant?.rent_due_date ? String(tenant.rent_due_date).slice(0, 7) : null;
-  return !!cycle && String(period || '').slice(0, 7) === cycle;
+  const cycle = periodKeyOf(tenant?.rent_due_date);
+  return !!cycle && periodKeyOf(period) === cycle;
 }
 
 async function countersAuthoritativeForCycle(tenant, period) {
@@ -1328,6 +1336,346 @@ function billingMonthOfPayment(p) {
     return `${pd.getFullYear()}-${String(pd.getMonth() + 1).padStart(2, '0')}`;
   }
   return String(pd || '').slice(0, 7);
+}
+
+// ── Scoped final-outstanding derivation (read-only, evidence-gated) ──────────
+// Every correction below is DERIVED from existing audit markers, approved
+// allocation snapshots and live water invoices. Nothing here writes a payment,
+// receipt, allocation, reference or tenant counter. The base formula stays
+// "arrears + rent shortfall + penalties + garbage + flat water"; corrections are
+// added only where a scoped marker proves they belong to this billing period.
+
+function parseAuditDetails(raw) {
+  if (!raw) return {};
+  if (typeof raw === 'object') return raw;
+  try { return JSON.parse(raw); } catch (_) { return {}; }
+}
+
+function auditMonthsOf(audit) {
+  const d = parseAuditDetails(audit?.details);
+  const months = Array.isArray(d.months)
+    ? d.months
+    : (Array.isArray(d.resolution?.months) ? d.resolution.months : []);
+  return months.map((m) => String(typeof m === 'object' ? (m.month || m.period) : m || '').slice(0, 7)).filter(Boolean);
+}
+
+// One read-only evidence pass serves the dashboard, profile, statement,
+// invoice, report and message surfaces so none of them can disagree.
+async function collectFinalOutstandingEvidence(period) {
+  const key = periodKeyOf(period);
+  const auditRes = await query(`
+    SELECT id, action, entity_id, entity_type, details::text AS details, created_at::text AS created_at
+    FROM audit_log
+    WHERE action IN ('reconciliation_correction', 'overpayment_resolved')`);
+  const auditsByTenant = new Map();
+  for (const row of auditRes.rows) {
+    const d = parseAuditDetails(row.details);
+    const code = String(d.tenant_code || row.entity_id || '');
+    if (!code) continue;
+    if (!auditsByTenant.has(code)) auditsByTenant.set(code, []);
+    auditsByTenant.get(code).push({ ...row, parsed: d });
+  }
+
+  // Water invoices are only counted when they are water-only, still live and
+  // actually payable in this cycle (payment_month, with billing_month fallback).
+  const waterOnly = WATER_ONLY_SQL.replace(
+    /\b(rent_amount|garbage_fee|rent_arrears|garbage_arrears|other_arrears)\b/g,
+    (name) => `wi.${name}`
+  );
+  const waterRes = await query(`
+    SELECT wi.tenant_code, wi.wtr_number, wi.billing_month, wi.payment_month,
+           GREATEST(COALESCE(wi.total_amount_payable, 0), COALESCE(wi.total_amount, 0)) AS amount
+    FROM water_invoices wi
+    WHERE COALESCE(UPPER(wi.status), '') NOT IN ('PAID', 'VOID')
+      AND GREATEST(COALESCE(wi.total_amount_payable, 0), COALESCE(wi.total_amount, 0)) > 0
+      AND (wi.payment_month = $1 OR wi.billing_month = $1)
+      AND ${waterOnly}`, [key]);
+  const waterByTenant = new Map();
+  for (const w of waterRes.rows) {
+    const current = waterByTenant.get(w.tenant_code) || { amount: 0, invoices: [] };
+    current.amount = roundMoney(current.amount + Number(w.amount || 0));
+    current.invoices.push(w.wtr_number);
+    waterByTenant.set(w.tenant_code, current);
+  }
+
+  const payRes = await query(`
+    SELECT DISTINCT ON (tenant_code) tenant_code, id, amount, payment_type, billing_period,
+           payment_date::text AS payment_date, receipt_number, mpesa_reference, allocation_breakdown
+    FROM payments
+    WHERE status = 'Approved'
+    ORDER BY tenant_code, payment_date DESC NULLS LAST, id DESC`);
+  const latestPaymentByTenant = new Map();
+  for (const p of payRes.rows) latestPaymentByTenant.set(p.tenant_code, p);
+
+  return { period: key, auditsByTenant, waterByTenant, latestPaymentByTenant };
+}
+
+/**
+ * Return the final outstanding amount and the evidence that produced it.
+ * `options.base` lets a caller pass its own pre-correction balance (the
+ * enhanced report uses rent_due − qualifying rent paid; statements use their
+ * period ledger). Corrections are CAPPED so a credit can clear a balance but
+ * never manufacture a new overpayment on a surface that had none.
+ */
+function allocationOutstandingComponents(alloc) {
+  const n = (v) => Number(v || 0);
+  return roundMoney(n(alloc?.remainingRent) + n(alloc?.remainingArrears) + n(alloc?.remainingGarbage) +
+    n(alloc?.remainingWater) + n(alloc?.remainingPenalties) + n(alloc?.remainingMaintenance) +
+    n(alloc?.remainingOther) + n(alloc?.remainingDeposit) + n(alloc?.remainingAgreement));
+}
+
+function deriveFinalOutstanding(tenant, options = {}) {
+  if (!tenant) return null;
+  const period = periodKeyOf(options.period) || periodKeyOf(tenant.rent_due_date);
+  const code = String(tenant.tenant_code || tenant.id || '');
+  const evidence = options.evidence || { auditsByTenant: new Map(), waterByTenant: new Map(), latestPaymentByTenant: new Map() };
+  const audits = evidence.auditsByTenant.get(code) || [];
+  const latest = evidence.latestPaymentByTenant.get(code) || null;
+  const alloc = allocationOf(latest);
+  const periodPayment = latest && billingMonthOfPayment(latest) === period ? latest : null;
+  const number = (v) => Number(v || 0);
+
+  const components = {
+    arrears: roundMoney(Math.max(0, number(tenant.arrears))),
+    rent_shortfall: roundMoney(Math.max(0, number(tenant.rent_amount) - number(tenant.rent_paid_this_month))),
+    penalties: roundMoney(Math.max(0, number(options.penalties))),
+    garbage: roundMoney(Math.max(0, number(tenant.garbage_fee_amount) - number(tenant.garbage_fee_paid))),
+    water_flat: roundMoney(Math.max(0, number(tenant.water_charge_amount) - number(tenant.water_charge_paid))),
+  };
+  let base = roundMoney(options.base != null ? number(options.base)
+    : components.arrears + components.rent_shortfall + components.penalties + components.garbage + components.water_flat);
+  const rawBase = base;
+  const adjustments = [];
+
+  // C201 class: the signed audit says the deposit shortfall is NOT rent
+  // arrears. The latest allocation must itself prove the shortfall by showing
+  // remainingBalance = remainingRent + remainingDeposit.
+  const depositAudit = audits.find((a) => a.action === 'reconciliation_correction'
+    && /deposit shortfall is not rent arrears/i.test(String(a.parsed?.reason || ''))
+    && number(a.parsed?.corrected_value?.arrears) === 0);
+  const depositShortfall = alloc ? Math.max(0, number(alloc.remainingDeposit)) : 0;
+  const depositIdentity = alloc && Math.abs(number(alloc.remainingBalance)
+    - number(alloc.remainingRent) - depositShortfall) < 0.005;
+  const depositAdjustment = !options.baseIncludesDepositShortfall
+    && depositAudit && periodPayment && depositShortfall > 0 && depositIdentity
+    ? depositShortfall : 0;
+  if (depositAdjustment > 0) {
+    adjustments.push({
+      kind: 'deposit_shortfall', amount: depositAdjustment,
+      receipt_number: latest.receipt_number || '', reason: depositAudit.parsed?.reason || '',
+    });
+  }
+
+  // EX502/SS3 class: the last receipt proves the deposit + agreement were
+  // fully settled. A residual "remainingDeposit" slot is not money still owed
+  // by the tenant, so a caller that starts from the allocation snapshot (a
+  // receipt, for example) must not display it as an outstanding balance.
+  const depositSatisfied = !!(alloc && number(tenant.deposit_amount) > 0
+    && number(latest.amount) >= number(tenant.deposit_amount)
+    && number(alloc.depositSettled || 0) + number(alloc.agreementSettled || 0) >= number(tenant.deposit_amount)
+    && number(alloc.remainingRent || 0) <= 0.005 && number(alloc.remainingArrears || 0) <= 0.005);
+  if (depositSatisfied && base > 0.005) {
+    adjustments.push({
+      kind: 'deposit_satisfied', amount: roundMoney(-base),
+      receipt_number: latest?.receipt_number || '', reason: 'deposit and agreement fully settled by this receipt',
+    });
+    base = 0;
+  }
+
+  // BH22 class: a live, water-only invoice payable in this cycle is a real
+  // charge even when the legacy flat water slot has already been settled.
+  const waterEvidence = evidence.waterByTenant.get(code);
+  const flatWaterShortfall = components.water_flat;
+  const alreadyBilledWater = roundMoney(Math.max(0, number(options.waterAlreadyBilled)));
+  let waterAdjustment = waterEvidence
+    ? roundMoney(Math.max(0, number(waterEvidence.amount) - flatWaterShortfall - alreadyBilledWater)) : 0;
+  if (waterAdjustment > 0) {
+    adjustments.push({
+      kind: 'water_invoice', amount: waterAdjustment,
+      receipt_number: '', reason: (waterEvidence.invoices || []).join(', '),
+    });
+  }
+
+  // A signed water-invoice correction can be narrower than the report's flat
+  // water fallback (BH41: report 3,000 vs signed invoice 2,000). This is a
+  // report-only delta: the caller supplies the water amount it actually billed,
+  // so profile/statement/receipt surfaces (which start from the tenant ledger
+  // or the allocation snapshot) are untouched.
+  const waterChargeAudit = audits.find((a) => a.action === 'reconciliation_correction'
+    && /^correct water charge to signed invoice/i.test(String(a.parsed?.reason || ''))
+    && a.parsed?.corrected_value?.water_charge_amount != null);
+  let auditedWaterDelta = 0;
+  if (waterChargeAudit && options.reportWaterAmount != null) {
+    auditedWaterDelta = roundMoney(number(waterChargeAudit.parsed.corrected_value.water_charge_amount)
+      - number(options.reportWaterAmount));
+    if (Math.abs(auditedWaterDelta) > 0.005) {
+      adjustments.push({
+        kind: 'water_charge_corrected', amount: auditedWaterDelta,
+        receipt_number: latest?.receipt_number || '', reason: waterChargeAudit.parsed?.reason || '',
+      });
+      waterAdjustment = roundMoney(waterAdjustment + auditedWaterDelta);
+    }
+  }
+
+  const overpaymentAudits = audits.filter((a) => a.action === 'overpayment_resolved');
+  const coversThisPeriod = overpaymentAudits.some((a) => auditMonthsOf(a).includes(period));
+  const markerMonth = periodKeyOf(tenant.advance_rent_until);
+  const receiptOverpayment = alloc ? Math.max(0, number(alloc.overpayment)) : 0;
+
+  // EX304 class: management explicitly moved the live counters to a FUTURE
+  // cycle. When the receipt in THIS period already allocated a zero balance,
+  // the current counters must not be projected backwards. This is gated by the
+  // audit's authoritative-cycle marker and by that receipt's allocation; it is
+  // not a blanket use of the latest remainingBalance.
+  const futureCycleAudit = audits.find((a) => a.action === 'reconciliation_correction'
+    && /counters authoritative/i.test(String(a.parsed?.reason || ''))
+    && markerMonth && markerMonth !== period
+    && !authoritativeCountersApply(tenant, period));
+  const periodAllocation = allocationOf(periodPayment);
+  const settledThisPeriod = !!(futureCycleAudit && periodAllocation
+    && Math.abs(number(periodAllocation.remainingBalance)) <= 0.005
+    && number(periodAllocation.overpayment) > 0);
+  if (settledThisPeriod && Math.abs(base) > 0.005) {
+    adjustments.push({
+      kind: 'cycle_scoped_settlement', amount: roundMoney(-base),
+      receipt_number: periodPayment.receipt_number || '',
+      reason: `counters belong to ${markerMonth}; ${period} receipt allocation cleared the cycle`,
+    });
+    base = 0;
+  }
+
+  // When the signed-invoice correction also proves the cycle's outstanding
+  // through the CURRENT receipt's allocation, restore that audited balance in
+  // the report. This is gated by BOTH the management audit and the allocation
+  // snapshot — never a blanket latest-remainingBalance swap.
+  let cycleBalanceCorrection = 0;
+  if (waterChargeAudit && periodPayment && periodAllocation && Math.abs(auditedWaterDelta) > 0.005) {
+    const allocationBalance = roundMoney(number(periodAllocation.remainingBalance));
+    const allocationComponents = allocationOutstandingComponents(periodAllocation);
+    if (allocationBalance > 0 && approxEqual(allocationBalance, allocationComponents)) {
+      const afterWater = roundMoney(base + depositAdjustment + waterAdjustment);
+      if (allocationBalance > afterWater + 0.005) {
+        cycleBalanceCorrection = roundMoney(allocationBalance - afterWater);
+        adjustments.push({
+          kind: 'allocation_balance_restored', amount: cycleBalanceCorrection,
+          receipt_number: periodPayment.receipt_number || '',
+          reason: `${period} allocation snapshot after audited water-charge correction`,
+        });
+      }
+    }
+  }
+
+  const running = roundMoney(base + depositAdjustment + waterAdjustment + cycleBalanceCorrection);
+
+  // BH45 class: an audited overpayment resolving THIS period clears the
+  // amount actually owed here. The remaining advance stays an advance and
+  // never becomes a new negative balance on a statement or dashboard card.
+  let advanceAdjustment = 0;
+  const alreadyCreditedAdvance = roundMoney(Math.max(0, number(options.advanceAlreadyCredited)));
+  if (coversThisPeriod && receiptOverpayment > alreadyCreditedAdvance + 0.005) {
+    advanceAdjustment = -Math.min(Math.max(0, running), receiptOverpayment - alreadyCreditedAdvance);
+    if (advanceAdjustment < 0) {
+      adjustments.push({
+        kind: 'advance_rent_cover', amount: advanceAdjustment,
+        receipt_number: latest.receipt_number || '', reason: `advance applied to ${period}`,
+      });
+    }
+  }
+
+  // A future overpayment is not spendable in this period. It may only remove
+  // a phantom negative balance produced by a caller that passed raw cash as
+  // the base; it must never create a new credit.
+  let futureAdvanceAdjustment = 0;
+  if (!coversThisPeriod && !settledThisPeriod && overpaymentAudits.length > 0 && receiptOverpayment > 0
+      && markerMonth && markerMonth !== period && !authoritativeCountersApply(tenant, period)) {
+    const afterAdvance = running + advanceAdjustment;
+    futureAdvanceAdjustment = Math.min(receiptOverpayment, Math.max(0, -afterAdvance));
+    if (futureAdvanceAdjustment > 0) {
+      adjustments.push({
+        kind: 'future_advance_removed', amount: futureAdvanceAdjustment,
+        receipt_number: latest.receipt_number || '', reason: `advance belongs to ${markerMonth}`,
+      });
+    }
+  }
+
+  const signed = roundMoney(running + advanceAdjustment + futureAdvanceAdjustment);
+  const finalOutstanding = roundMoney(Math.max(0, signed));
+  const hasAuthority = adjustments.length > 0 || depositSatisfied;
+  const status = !hasAuthority ? null
+    : (finalOutstanding <= 0.005 ? 'PAID' : (base > 0.005 || depositAdjustment > 0 || waterAdjustment > 0 ? 'PARTIAL' : 'UNPAID'));
+
+  return {
+    tenant_code: code,
+    period,
+    base,
+    signed_balance: signed,
+    final_outstanding: finalOutstanding,
+    outstanding_balance: finalOutstanding,
+    status,
+    is_fully_paid: hasAuthority ? finalOutstanding <= 0.005 : null,
+    components,
+    adjustments,
+    adjustment_total: roundMoney(signed - rawBase),
+    // Derived report deltas: negative amounts reduce effective Rent Paid,
+    // positive water amounts increase Rent Due. No stored value is touched.
+    report: {
+      prior_credit_delta: roundMoney(rawBase + waterAdjustment - signed),
+      water_due_delta: waterAdjustment,
+    },
+    evidence: {
+      receipt_number: latest?.receipt_number || '',
+      receipt_amount: latest ? number(latest.amount) : 0,
+      allocation_remaining_balance: alloc ? number(alloc.remainingBalance) : 0,
+      audit_ids: audits.map((a) => a.id),
+      water_invoices: waterEvidence?.invoices || [],
+    },
+  };
+}
+
+async function getFinalOutstandingContext(tenant, options = {}) {
+  const evidence = options.evidence || await collectFinalOutstandingEvidence(options.period);
+  return deriveFinalOutstanding(tenant, { ...options, evidence });
+}
+
+// Dashboard / collection list correction map. Base components are reconstructed
+// from the same tenant counters the SQL cards use, so the card equals its rows.
+/**
+ * Receipt display balance: the saved allocation is the starting point, then
+ * the same audited evidence adjusts only the displayed figure. A receipt never
+ * rewrites its allocation snapshot, reference or payment row.
+ */
+async function getReceiptFinalContext(tenant, payment, allocation) {
+  return getFinalOutstandingContext(tenant, {
+    period: billingMonthOfPayment(payment) || periodKeyOf(payment?.billing_period),
+    base: Number(allocation?.remainingBalance || 0),
+    // The allocation already contains any deposit shortfall and any water
+    // charges it settled; adding them again would double count.
+    baseIncludesDepositShortfall: true,
+    waterAlreadyBilled: Number(allocation?.remainingWater || 0),
+  });
+}
+
+async function getReceiptFinalBalance(tenant, payment, allocation) {
+  const ctx = await getReceiptFinalContext(tenant, payment, allocation).catch(() => null);
+  return ctx ? ctx.final_outstanding : Number(allocation?.remainingBalance || 0);
+}
+
+async function getFinalOutstandingCorrections(period) {
+  const key = String(period || new Date().toISOString().slice(0, 7)).slice(0, 7);
+  const [evidence, tenantRes, penaltyRes] = await Promise.all([
+    collectFinalOutstandingEvidence(key),
+    query(`SELECT * FROM tenants`),
+    query(`SELECT tenant_code, COALESCE(SUM(amount), 0) AS amount FROM penalties WHERE status = 'Pending' GROUP BY tenant_code`),
+  ]);
+  const penaltiesByTenant = new Map(penaltyRes.rows.map((r) => [r.tenant_code, Number(r.amount || 0)]));
+  const map = new Map();
+  for (const t of tenantRes.rows) {
+    const ctx = deriveFinalOutstanding(t, {
+      period: key, evidence, penalties: penaltiesByTenant.get(t.tenant_code) || 0,
+    });
+    map.set(t.tenant_code, ctx);
+  }
+  return map;
 }
 
 // ── Advance coverage helpers (transaction truth, 28 Nov 2026) ───────────────
@@ -4195,6 +4543,7 @@ async function getDashboardMetrics() {
   const monthStart = today.slice(0, 8) + '01';
   const due7Limit = DASH_ADD_DAYS(today, 7);
   const period = today.slice(0, 7);
+  const corrections = await getFinalOutstandingCorrections(period);
 
   // One pass over tenants: every card count uses the shared DASH predicates.
   const tenantStats = await query(`
@@ -4251,20 +4600,37 @@ async function getDashboardMetrics() {
   const ps = paymentStats.rows[0];
   const ms = msgStats.rows[0];
   const as = arrearsStats.rows[0];
+  const occupiedCodes = await query(`SELECT tenant_code FROM tenants WHERE status <> 'Vacant'`);
 
   const arrearsBf = Number(as.arrears_bf);
   const unpaidRent = Number(as.unpaid_rent);
   const penaltiesPending = Number(as.penalties_pending);
   const garbageShortfall = Number(as.garbage_shortfall);
   const waterShortfall = Number(as.water_shortfall);
-  // Total outstanding = rent arrears + applicable charges (penalties,
-  // garbage, water) per the allocation rules — deposits, agreement fees,
-  // credit and advance balances never enter this figure.
-  const totalArrears = arrearsBf + unpaidRent + penaltiesPending + garbageShortfall + waterShortfall;
+  const baseTotal = arrearsBf + unpaidRent + penaltiesPending + garbageShortfall + waterShortfall;
+  // Total outstanding = the same evidence-gated final balance used by the
+  // profile and enhanced report. Deposits, agreement fees and receipts remain
+  // untouched; scoped corrections are surfaced as their own component.
+  let totalArrears = 0;
+  let correctionAdjustment = 0;
+  const appliedCorrections = [];
+  for (const row of occupiedCodes.rows) {
+    const ctx = corrections.get(row.tenant_code);
+    if (!ctx) continue;
+    totalArrears += ctx.final_outstanding;
+    correctionAdjustment += ctx.adjustment_total;
+    if (ctx.adjustments.length) appliedCorrections.push({
+      tenant_code: ctx.tenant_code,
+      receipt_number: ctx.evidence.receipt_number || null,
+      adjustments: ctx.adjustments,
+    });
+  }
+  if (!occupiedCodes.rows.length) totalArrears = baseTotal;
 
   const expected = Number(as.expected);
   const collected = Number(as.collected);
-  const outstanding = expected - collected;
+  const outstandingBeforeCorrection = expected - collected;
+  const outstanding = Number((outstandingBeforeCorrection + correctionAdjustment).toFixed(2));
   const percent = expected > 0 ? Math.round((collected / expected) * 1000) / 10 : 0;
 
   return {
@@ -4281,12 +4647,16 @@ async function getDashboardMetrics() {
       pending_count: parseInt(ps.pending_count, 10) || 0,
       paid_count: parseInt(ps.paid_count, 10) || 0,
       total_arrears: totalArrears,
+      total_arrears_before_correction: baseTotal,
+      correction_adjustment: correctionAdjustment,
+      applied_corrections: appliedCorrections,
       arrears_breakdown: {
         arrears_bf: arrearsBf,
         unpaid_rent: unpaidRent,
         penalties: penaltiesPending,
         garbage: garbageShortfall,
         water: waterShortfall,
+        corrections: correctionAdjustment,
       },
     },
     collection: {
@@ -4295,6 +4665,8 @@ async function getDashboardMetrics() {
       expected,
       collected,
       outstanding,
+      outstanding_before_correction: outstandingBeforeCorrection,
+      correction_adjustment: correctionAdjustment,
       percent,
     },
     messages_today: parseInt(ms.messages_today, 10) || 0,
@@ -4309,6 +4681,15 @@ async function getDashboardDrilldown(kind) {
   const due7Limit = DASH_ADD_DAYS(today, 7);
   const period = today.slice(0, 7);
   const generatedAt = new Date().toISOString();
+  const corrections = await getFinalOutstandingCorrections(period);
+  const finalBalanceOf = (r) => {
+    const ctx = r?.tenant_code ? corrections.get(r.tenant_code) : null;
+    return ctx ? ctx.final_outstanding : dashBalanceOf(r);
+  };
+  const finalAdjustmentOf = (r) => {
+    const ctx = r?.tenant_code ? corrections.get(r.tenant_code) : null;
+    return ctx ? ctx.adjustment_total : 0;
+  };
 
   if (kind === 'vacant') {
     const res = await query(`
@@ -4340,7 +4721,9 @@ async function getDashboardDrilldown(kind) {
       return {
         ...r,
         overdue_rent: Number(r.arrears_bf || 0) + Number(r.unpaid_rent || 0),
-        outstanding_balance: dashBalanceOf(r),
+        outstanding_balance: finalBalanceOf(r),
+        balance_before_correction: dashBalanceOf(r),
+        correction_adjustment: finalAdjustmentOf(r),
         overdue_since: anchor,
         overdue_days: dashDaysBetween(anchor, today),
       };
@@ -4366,13 +4749,19 @@ async function getDashboardDrilldown(kind) {
       FROM tenants t
       WHERE ${DASH.due7(today, due7Limit)}
       ORDER BY t.rent_due_date, t.property_name NULLS LAST, t.name`);
+    const rows = res.rows.map((r) => ({
+      ...r,
+      amount_due_before_correction: Number(r.amount_due || 0),
+      amount_due: finalBalanceOf(r),
+      correction_adjustment: finalAdjustmentOf(r),
+    }));
     return {
       kind, generated_at: generatedAt,
       totals: {
-        units: res.rows.length,
-        amount_due: res.rows.reduce((s, r) => s + Number(r.amount_due || 0), 0),
+        units: rows.length,
+        amount_due: rows.reduce((s, r) => s + Number(r.amount_due || 0), 0),
       },
-      rows: res.rows,
+      rows,
     };
   }
 
@@ -4392,11 +4781,13 @@ async function getDashboardDrilldown(kind) {
       WHERE p.status = 'Pending'
       ORDER BY p.recorded_at DESC NULLS LAST, p.id DESC`);
     const rows = res.rows.map((r) => {
-      const expected = dashBalanceOf(r); // tenant obligation before approval
+      const expected = finalBalanceOf(r); // tenant obligation after scoped corrections
       const paid = Number(r.paid_amount || 0);
       return {
         ...r,
         expected_amount: expected,
+        expected_amount_before_correction: dashBalanceOf(r),
+        correction_adjustment: finalAdjustmentOf(r),
         remaining_balance: Math.max(0, expected - paid),
       };
     });
@@ -4423,7 +4814,12 @@ async function getDashboardDrilldown(kind) {
     // Rows are filtered to outstanding > 0 and sorted in JS by the same
     // balance formula the card totals use (sum of rows == card figure).
     const rows = res.rows
-      .map((r) => ({ ...r, outstanding_balance: dashBalanceOf(r) }))
+      .map((r) => ({
+        ...r,
+        outstanding_balance: finalBalanceOf(r),
+        balance_before_correction: dashBalanceOf(r),
+        correction_adjustment: finalAdjustmentOf(r),
+      }))
       .filter((r) => r.outstanding_balance > 0)
       .sort((a, b) => b.outstanding_balance - a.outstanding_balance);
     return {
@@ -4435,6 +4831,7 @@ async function getDashboardDrilldown(kind) {
         penalties: rows.reduce((s, r) => s + Number(r.penalties_pending || 0), 0),
         garbage: rows.reduce((s, r) => s + Number(r.garbage_due || 0), 0),
         water: rows.reduce((s, r) => s + Number(r.water_due || 0), 0),
+        corrections: rows.reduce((s, r) => s + Number(r.correction_adjustment || 0), 0),
         outstanding: rows.reduce((s, r) => s + r.outstanding_balance, 0),
       },
       rows,
@@ -4478,20 +4875,37 @@ async function getDashboardDrilldown(kind) {
       WHERE ${DASH.occupied}
       ORDER BY GREATEST(0, t.rent_amount - t.rent_paid_this_month) DESC,
                t.property_name NULLS LAST, t.name`);
-    const expected = res.rows.reduce((s, r) => s + Number(r.expected || 0), 0);
-    const collected = res.rows.reduce((s, r) => s + Number(r.collected || 0), 0);
+    const rows = res.rows.map((r) => {
+      const outstandingBeforeCorrection = Number(r.outstanding || 0);
+      const correctionAdjustment = finalAdjustmentOf(r);
+      return {
+        ...r,
+        outstanding_before_correction: outstandingBeforeCorrection,
+        // Collection progress is the CURRENT CYCLE rent shortfall plus the
+        // scoped correction for that cycle — not the tenant's full arrears
+        // balance (which belongs to the Total Arrears card).
+        outstanding: outstandingBeforeCorrection + correctionAdjustment,
+        correction_adjustment: correctionAdjustment,
+      };
+    });
+    const expected = rows.reduce((s, r) => s + Number(r.expected || 0), 0);
+    const collected = rows.reduce((s, r) => s + Number(r.collected || 0), 0);
+    const outstandingBeforeCorrection = rows.reduce((s, r) => s + Number(r.outstanding_before_correction || 0), 0);
+    const correctionAdjustment = rows.reduce((s, r) => s + Number(r.correction_adjustment || 0), 0);
     return {
       kind, generated_at: generatedAt,
       period,
       period_label: DASH_MONTH_LABEL(period),
       totals: {
-        units: res.rows.length,
+        units: rows.length,
         expected,
         collected,
-        outstanding: expected - collected,
+        outstanding: rows.reduce((s, r) => s + Number(r.outstanding || 0), 0),
+        outstanding_before_correction: outstandingBeforeCorrection,
+        correction_adjustment: correctionAdjustment,
         percent: expected > 0 ? Math.round((collected / expected) * 1000) / 10 : 0,
       },
-      rows: res.rows,
+      rows,
     };
   }
 
@@ -4782,6 +5196,11 @@ async function getPropertyCollectionReport(houseId, billingMonth) {
   const waterByTenant = {};
   for (const r of waterRes.rows) waterByTenant[r.tenant_code] = Math.max(0, Number(r.total || 0));
 
+  // Scoped audited corrections use the same final outstanding as the profile,
+  // dashboard, statement and enhanced report. Cash receipts and the original
+  // allocation chain are never rewritten — only this derived balance moves.
+  const corrections = await getFinalOutstandingCorrections(billingMonth);
+
   // Build rows
   const rows = [];
   const transactions = [];
@@ -4817,11 +5236,21 @@ async function getPropertyCollectionReport(houseId, billingMonth) {
     const mpesaReferences = tenantPayments.map(p => p.mpesa_reference).filter(Boolean).join(', ') || '—';
     const datesPaid = tenantPayments.map(p => p.payment_date).filter(Boolean).join(', ') || '—';
 
-    const balanceCF = amountPaid - totalExpectedForTenant;
+    const balanceCFBeforeCorrection = amountPaid - totalExpectedForTenant;
+    const ctx = corrections.get(tc);
+    // Evidence includes a signed audit marker or a live water invoice, not
+    // merely the latest receipt. BH41 has status=null in the ledger-derived
+    // context but its audited water correction still governs this report.
+    const hasEvidence = !!(ctx && (ctx.adjustments?.length ||
+      ctx.evidence?.audit_ids?.length || ctx.evidence?.water_invoices?.length));
+    const corrected = hasEvidence;
+    const balanceCF = corrected
+      ? -Number(ctx.final_outstanding || 0)
+      : balanceCFBeforeCorrection;
     let status = 'UNPAID';
-    if (totalExpectedForTenant === 0 && amountPaid === 0) {
+    if (totalExpectedForTenant === 0 && amountPaid === 0 && !corrected) {
       status = '—';
-    } else if (balanceCF === 0 && amountPaid > 0) {
+    } else if (Math.abs(balanceCF) < 0.005 && (amountPaid > 0 || corrected)) {
       status = 'PAID';
       countPaid++;
     } else if (balanceCF > 0) {
@@ -4854,6 +5283,9 @@ async function getPropertyCollectionReport(houseId, billingMonth) {
       receipt_numbers: receiptNumbers,
       dates_paid: datesPaid,
       balance_cf: balanceCF,
+      balance_cf_before_correction: balanceCFBeforeCorrection,
+      correction_adjustment: corrected ? ctx.adjustment_total : 0,
+      final_outstanding_context: corrected ? ctx : null,
       status,
     });
 
@@ -4908,6 +5340,8 @@ async function getOutstandingBalances(house_id) {
            t.rent_paid_this_month, t.deposit_amount, t.deposit_paid,
            t.garbage_fee_amount, t.garbage_fee_paid,
            t.water_charge_amount, t.water_charge_paid,
+           t.advance_rent_until::text AS advance_rent_until,
+           t.rent_due_date::text AS rent_due_date,
            COALESCE((
              SELECT SUM(p.amount) FROM penalties p
              WHERE p.tenant_code = t.tenant_code AND p.status = 'Pending'
@@ -4944,24 +5378,33 @@ async function getOutstandingBalances(house_id) {
     q += ` AND t.house_paybill_number = $${params.length}`;
   }
   q += ' ORDER BY h.house_name ASC, t.tenant_code ASC';
-  const res = await query(q, params);
-  const rows = res.rows.map(r => ({
-    ...r,
-    arrears: Number(r.arrears || 0),
-    rent_due: Number(r.rent_due || 0),
-    garbage_due: Number(r.garbage_due || 0),
-    water_due: Number(r.water_due || 0),
-    deposit_amount: Number(r.deposit_amount || 0),
-    deposit_paid: Number(r.deposit_paid || 0),
-    garbage_fee_amount: Number(r.garbage_fee_amount || 0),
-    garbage_fee_paid: Number(r.garbage_fee_paid || 0),
-    water_charge_amount: Number(r.water_charge_amount || 0),
-    water_charge_paid: Number(r.water_charge_paid || 0),
-    rent_amount: Number(r.rent_amount || 0),
-    rent_paid_this_month: Number(r.rent_paid_this_month || 0),
-    penalties_outstanding: Number(r.penalties_outstanding || 0),
-    outstanding: Number(r.outstanding || 0),
-  }));
+  const [res, corrections] = await Promise.all([
+    query(q, params),
+    getFinalOutstandingCorrections(new Date().toISOString().slice(0, 7)),
+  ]);
+  const rows = res.rows.map(r => {
+    const ctx = corrections.get(r.tenant_code);
+    const baseOutstanding = Number(r.outstanding || 0);
+    return {
+      ...r,
+      arrears: Number(r.arrears || 0),
+      rent_due: Number(r.rent_due || 0),
+      garbage_due: Number(r.garbage_due || 0),
+      water_due: Number(r.water_due || 0),
+      deposit_amount: Number(r.deposit_amount || 0),
+      deposit_paid: Number(r.deposit_paid || 0),
+      garbage_fee_amount: Number(r.garbage_fee_amount || 0),
+      garbage_fee_paid: Number(r.garbage_fee_paid || 0),
+      water_charge_amount: Number(r.water_charge_amount || 0),
+      water_charge_paid: Number(r.water_charge_paid || 0),
+      rent_amount: Number(r.rent_amount || 0),
+      rent_paid_this_month: Number(r.rent_paid_this_month || 0),
+      penalties_outstanding: Number(r.penalties_outstanding || 0),
+      outstanding: ctx && ctx.status ? ctx.final_outstanding : baseOutstanding,
+      outstanding_before_correction: baseOutstanding,
+      final_outstanding_context: ctx && ctx.status ? ctx : null,
+    };
+  });
   return sortUnitRecords(rows, {
     propertyOf: (r) => r.house_name || r.property_name || '',
     unitOf: (r) => r.unit_label || r.tenant_code || '',
@@ -5605,7 +6048,7 @@ async function getTenantStatement(tenantCode, period) {
   const garbageCharged = inTenancy
     ? (garbageOneTime ? Math.max(0, garbageFee - Number(tenant.garbage_fee_paid || 0)) : garbageFee)
     : 0;
-  const chargesPeriod = useAuthoritative
+  let chargesPeriod = useAuthoritative
     ? roundMoney(waterShortfall + pendingChargesAmount)
     : (chargesByMonth[stmtPeriod] || 0); // recorded during the month
   const rawPaymentsPeriod = payChargesByMonth[stmtPeriod] || 0; // received this month (billing payments)
@@ -5615,7 +6058,7 @@ async function getTenantStatement(tenantCode, period) {
   const paymentsPeriod = useAuthoritative
     ? authoritativeCycleCash(tenant)
     : rawPaymentsPeriod;
-  const totalDue = opening + rentCharged + garbageCharged + chargesPeriod;
+  let totalDue = opening + rentCharged + garbageCharged + chargesPeriod;
   const creditBalance = Number(tenant.credit_balance || 0);
   const advanceRentBalance = Number(tenant.advance_rent_balance || 0);
   // A future/full-month marker means rent was already consumed into coverage;
@@ -5625,7 +6068,37 @@ async function getTenantStatement(tenantCode, period) {
   // double-count EX304/SB1/SS5 credits on statements and PDFs.
   const advanceApplied = useAuthoritative ? 0 : advanceAppliedForPeriod(tenant, stmtPeriod);
   const appliedCredits = creditBalance + advanceApplied;
-  const outstandingBalance = Math.max(0, totalDue - paymentsPeriod - appliedCredits);
+  const outstandingBeforeCorrection = Math.max(0, totalDue - paymentsPeriod - appliedCredits);
+  const waterMonthOf = (w) => w.billing_month
+    ? String(w.billing_month).slice(0, 7) : ymOf(w.created_at);
+  const liveWater = (w) => !/^(PAID|VOID)$/i.test(String(w.status || ''));
+  const statementWaterBilled = waters
+    .filter((w) => liveWater(w) && waterMonthOf(w) === stmtPeriod)
+    .reduce((s, w) => s + Number(w.total_amount || 0), 0);
+  // A water-only invoice with payment_month = this cycle but an earlier
+  // billing_month has already been folded into `opening` by the month ledger.
+  // Tell the shared helper so it does not add the same invoice a second time.
+  const priorCycleWaterInOpening = useAuthoritative ? 0 : waters
+    .filter((w) => liveWater(w) && String(w.payment_month || '').slice(0, 7) === stmtPeriod
+      && waterMonthOf(w) < stmtPeriod)
+    .reduce((s, w) => s + Number(w.total_amount || 0), 0);
+  const finalContext = await getFinalOutstandingContext(tenant, {
+    period: stmtPeriod,
+    base: outstandingBeforeCorrection,
+    penalties: pendingChargesAmount,
+    waterAlreadyBilled: roundMoney(statementWaterBilled + priorCycleWaterInOpening),
+    advanceAlreadyCredited: advanceApplied,
+  });
+  const outstandingBalance = finalContext ? finalContext.final_outstanding : outstandingBeforeCorrection;
+  // A live water-only invoice can belong to this payment cycle even when its
+  // billing month is earlier. Surface it in the statement charge list/ledger so
+  // the printed arithmetic agrees with the final balance; the invoice itself is
+  // never changed or regenerated.
+  const statementWaterCorrection = roundMoney(finalContext?.report?.water_due_delta || 0);
+  if (statementWaterCorrection > 0) {
+    chargesPeriod = roundMoney(chargesPeriod + statementWaterCorrection);
+    totalDue = roundMoney(totalDue + statementWaterCorrection);
+  }
   const paidUpTo = computeRentPaidUpTo(tenant, payments);
 
   // History tables — strictly the selected period (all-time records are NOT
@@ -5657,6 +6130,18 @@ async function getTenantStatement(tenantCode, period) {
       category: 'water',
       status: w.status || 'Issued',
       amount: Number(w.total_amount || 0),
+    });
+  }
+  if (statementWaterCorrection > 0) {
+    const invoices = (finalContext?.evidence?.water_invoices || []).join(', ') || 'Water invoice';
+    chargeRows.push({
+      row_key: 'W-AUDIT',
+      invoice_number: invoices,
+      invoice_date: `${stmtPeriod}-01`,
+      description: `Water invoices payable in ${stmtPeriod}`,
+      category: 'water',
+      status: 'Issued',
+      amount: statementWaterCorrection,
     });
   }
   chargeRows.sort((a, b) => String(a.invoice_date).localeCompare(String(b.invoice_date)));
@@ -5707,7 +6192,9 @@ async function getTenantStatement(tenantCode, period) {
       pending_charges: chargesPeriod,       // 4. charges recorded during the month
       total_charges: totalDue,              // 5. total amount due
       total_payments: paymentsPeriod,       // 6. payments received during the month
-      outstanding_balance: outstandingBalance, // 7. balance after payments & credits
+      outstanding_balance: outstandingBalance, // 7. final outstanding after scoped corrections
+      outstanding_balance_before_correction: outstandingBeforeCorrection,
+      final_outstanding_context: finalContext,
       // Existing dashboard fields (preserved for the rest of the document)
       rent_amount: rentAmount,
       rent_paid_this_month: rentPaidThisMonth,
@@ -5830,8 +6317,24 @@ async function getRentInvoiceData(tenantCode, billingPeriod) {
   const advanceApplied = useAuthoritative ? 0 : advanceAppliedForPeriod(tenant, period);
   const appliedCredits = creditBalance + advanceApplied;
   const rawBalance = totalDue - paymentsReceived - appliedCredits;
-  const closingBalance = Math.max(0, rawBalance);
-  const overpayment = Math.max(0, -rawBalance);
+
+  // The same evidence-gated derivation used by the profile, dashboard and
+  // report adjusts only the displayed invoice figures — the saved receipt and
+  // allocation remain exactly as approved.
+  const finalContext = await getFinalOutstandingContext(tenant, {
+    period,
+    base: rawBalance,
+    penalties: sum(pending.map((p) => p.amount)),
+    advanceAlreadyCredited: advanceApplied,
+  });
+  const waterCorrection = roundMoney(finalContext?.report?.water_due_delta || 0);
+  if (waterCorrection > 0) {
+    charges.water = roundMoney(charges.water + waterCorrection);
+    charges.subtotal = roundMoney(charges.subtotal + waterCorrection);
+  }
+  const correctedTotalDue = roundMoney(totalDue + waterCorrection);
+  const closingBalance = finalContext ? finalContext.final_outstanding : Math.max(0, rawBalance);
+  const overpayment = finalContext ? Math.max(0, -finalContext.signed_balance) : Math.max(0, -rawBalance);
   const paidUpTo = await getRentPaidUpTo(tenantCode);
 
   return {
@@ -5855,7 +6358,8 @@ async function getRentInvoiceData(tenantCode, billingPeriod) {
     billing: { period, period_label: periodLabel, from_date: fromDate, to_date: toDateEnd },
     opening_balance: openingBalance,
     charges,
-    total_due: totalDue,
+    total_due: correctedTotalDue,
+    total_due_before_correction: totalDue,
     payments_received: paymentsReceived,
     credit_balance: creditBalance,
     advance_rent: advanceRent,
@@ -5864,6 +6368,8 @@ async function getRentInvoiceData(tenantCode, billingPeriod) {
     applied_credits: appliedCredits,
     overpayment,
     closing_balance: closingBalance,
+    closing_balance_before_correction: Math.max(0, rawBalance),
+    final_outstanding_context: finalContext,
     paid_up_to: paidUpTo?.paid_up_to || null,
     paid_up_to_month: paidUpTo?.paid_up_to_month || null,
     next_rent_due_from_paid_up_to: paidUpTo?.next_rent_due || null,
@@ -6701,6 +7207,12 @@ async function buildEnhancedMonthlyReport(month, housePaybill) {
   tenantQ += ` ORDER BY t.house_paybill_number, t.unit_label`;
   const tenantRes = await query(tenantQ, tenantParams);
 
+  // Scoped, read-only corrections are looked up once and applied to derived
+  // fields only. Payment rows, receipts, references and allocations stay as
+  // stored; only the effective Rent Paid / water charge used by the report can
+  // carry an audited adjustment.
+  const finalOutstandingEvidence = await collectFinalOutstandingEvidence(month);
+
   // 2. All approved payments belonging to this period — by billing_period
   // (the authoritative "which month does this money settle" tag, captures
   // advance rent dated in a prior month) OR by payment_date within the month
@@ -6817,7 +7329,7 @@ async function buildEnhancedMonthlyReport(month, housePaybill) {
   // Build unit-by-unit table
   let units = [];
   const statusCounts = { CLEARED: 0, PARTIALLY_PAID: 0, UNPAID: 0, VACANT: 0, BOOKED: 0, OVERPAYMENT: 0 };
-  let totalRentDue = 0, totalRentPaid = 0, totalDepositCollected = 0;
+  let totalRentDue = 0, totalRentPaid = 0, totalRentPaidCash = 0, totalDepositCollected = 0;
   let totalWaterCharges = 0, totalWaterCollected = 0, totalPenalties = 0;
   let totalGarbageCharges = 0, totalGarbageCollected = 0, totalPenaltyCollected = 0;
   let totalOpeningArrears = 0, totalOpeningAdvance = 0, totalMonthlyCharges = 0;
@@ -6885,7 +7397,7 @@ async function buildEnhancedMonthlyReport(month, housePaybill) {
     // NOT in the rent balance — including it here double-counts BH8-type
     // tenants whose 2000 water bill is settled separately and would inflate
     // their rent due (breaking the 18200 overpayment). Flat water only here.
-    const waterDue = Math.min(waterCharge, waterSettledThisMonth + waterStillOwed);
+    let waterDue = Math.min(waterCharge, waterSettledThisMonth + waterStillOwed);
 
     // ── Per-payment detail (complete, traceable history) ──────────────────
     // Every genuine payment for this tenant in the period is retained with its
@@ -6966,8 +7478,10 @@ async function buildEnhancedMonthlyReport(month, housePaybill) {
     // penalties). Deposits are reported separately and never settle rent.
     const chargePaidTotal = paymentDetail.reduce((s, d) => s + d.charge_allocated, 0);
     const totalReceived = paymentDetail.reduce((s, d) => s + Number(d.amount || 0), 0);
-    const priorCredit = Number(priorPrepay[t.tenant_code] || 0);
-    const qualifyingPaid = paymentDetail.reduce((s, d) => s + Number(d.qualifying_amount || 0), 0) + priorCredit;
+    const priorCreditCash = Number(priorPrepay[t.tenant_code] || 0);
+    let priorCredit = priorCreditCash;
+    const rentPaidCash = Number((paymentDetail.reduce((s, d) => s + Number(d.qualifying_amount || 0), 0) + priorCreditCash).toFixed(2));
+    const qualifyingPaid = rentPaidCash;
 
     // Opening balance brought forward for THIS period. Arrears are positive,
     // Opening Advance Rent is negative, and BOTH are netted once (never
@@ -7009,7 +7523,7 @@ async function buildEnhancedMonthlyReport(month, housePaybill) {
     const depositStillOwed = Math.max(0, Number(t.deposit_amount || 0) - Number(t.deposit_paid || 0));
     const depositDue = notYetMovedIn ? 0 : (depositPaid + depositStillOwed);
     const rentCharge = billedRent;
-    const rentDueTotal = Number((rentCharge + waterDue + garbageDue + penaltyTotal + balanceBf).toFixed(2));
+    let rentDueTotal = Number((rentCharge + waterDue + garbageDue + penaltyTotal + balanceBf).toFixed(2));
 
     // Latest payment for the glance columns (full history is in paymentDetail).
     const latestPayment = tenantPayments.length > 0
@@ -7018,8 +7532,27 @@ async function buildEnhancedMonthlyReport(month, housePaybill) {
 
     // Consolidated Rent Paid = exactly the qualifying payments listed in the
     // drill-down breakdown (including genuine advance/overpayment credits).
-    const rentPaidFull = Number(qualifyingPaid.toFixed(2));
-    const balance = Number((rentDueTotal - rentPaidFull).toFixed(2));
+    let rentPaidFull = Number(qualifyingPaid.toFixed(2));
+    let balance = Number((rentDueTotal - rentPaidFull).toFixed(2));
+    const balanceBeforeCorrection = balance;
+
+    // Evidence-gated corrections affect only derived report figures. The
+    // transaction history keeps the real receipt cash and original allocation.
+    const finalContext = deriveFinalOutstanding(t, {
+      period: month,
+      evidence: finalOutstandingEvidence,
+      base: balance,
+      reportWaterAmount: waterDue,
+      waterAlreadyBilled: waterInvoiceByTenant[t.tenant_code] || 0,
+      advanceAlreadyCredited: priorCreditCash,
+    });
+    if (finalContext && (finalContext.report.water_due_delta || finalContext.report.prior_credit_delta)) {
+      waterDue = Number((waterDue + finalContext.report.water_due_delta).toFixed(2));
+      rentDueTotal = Number((rentDueTotal + finalContext.report.water_due_delta).toFixed(2));
+      priorCredit = Number((priorCredit + finalContext.report.prior_credit_delta).toFixed(2));
+      rentPaidFull = Number((rentPaidFull + finalContext.report.prior_credit_delta).toFixed(2));
+      balance = Number((rentDueTotal - rentPaidFull).toFixed(2));
+    }
 
     // Status: negative = genuine overpayment/credit; ~0 = cleared; positive = owing.
     // PARTIALLY PAID when ANY qualifying money was received and a balance
@@ -7061,6 +7594,11 @@ async function buildEnhancedMonthlyReport(month, housePaybill) {
       receipt_no: listReceipts, transaction_ref: listRefs, payment_date: listDates,
       balance, status, payment_mode: paymentMode,
       tenant_code: t.tenant_code, prior_credit: priorCredit,
+      rent_paid_cash: rentPaidCash, prior_credit_cash: priorCreditCash,
+      rent_paid_adjustment: Number((rentPaidFull - rentPaidCash).toFixed(2)),
+      balance_before_correction: balanceBeforeCorrection,
+      balance_adjustment: Number((balance - balanceBeforeCorrection).toFixed(2)),
+      final_outstanding_context: finalContext,
       opening_arrears: openingArrears, opening_advance: openingAdvance,
       charge_collected: chargePaidTotal, total_received: totalReceived,
       water_collected: paymentDetail.reduce((s, d) => s + d.alloc_water, 0),
@@ -7080,6 +7618,7 @@ async function buildEnhancedMonthlyReport(month, housePaybill) {
     statusCounts[statusKey] = (statusCounts[statusKey] || 0) + 1;
     totalRentDue += rentDueTotal;
     totalRentPaid += rentPaidFull;
+    totalRentPaidCash += rentPaidCash;
     totalDepositCollected += depositPaid;
     totalWaterCharges += waterDue;
     totalWaterCollected += paymentDetail.reduce((s, d) => s + d.alloc_water, 0);
@@ -7212,6 +7751,8 @@ async function buildEnhancedMonthlyReport(month, housePaybill) {
     unpaid_units: statusCounts.UNPAID, overpayment_units: statusCounts.OVERPAYMENT,
     new_tenants: 0, vacated_tenants: 0,
     total_rent_due: totalRentDue, total_rent_paid: totalRentPaid,
+    total_rent_paid_cash: totalRentPaidCash,
+    total_rent_paid_adjustment: Number((totalRentPaid - totalRentPaidCash).toFixed(2)),
     total_monthly_charges: totalMonthlyCharges,
     total_deposit_collected: totalDepositCollected, total_water_charges: totalWaterCharges,
     total_water_collected: totalWaterCollected,
@@ -11518,6 +12059,12 @@ module.exports = {
   deletePayment,
   getDashboardMetrics,
   getDashboardDrilldown,
+  collectFinalOutstandingEvidence,
+  deriveFinalOutstanding,
+  getFinalOutstandingContext,
+  getFinalOutstandingCorrections,
+  getReceiptFinalBalance,
+  getReceiptFinalContext,
   logMessage,
   getPaymentDeliveryStatus,
   updateMessageDelivery,

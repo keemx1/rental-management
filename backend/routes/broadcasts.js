@@ -40,7 +40,7 @@ function applyTemplate(body, tenant, house, fin) {
 // (including advance rent / credits). Fully-paid tenants must never be reminded.
 // Cross-period payments are recognised via arrears (carried forward) and the
 // advance/credit pools - not just the current month's records.
-function verifyTenantPayment(tenant) {
+async function verifyTenantPayment(tenant, corrections = null) {
   const num = (v) => Number(v || 0);
   const arrears = num(tenant.arrears);
   const rentAmount = num(tenant.rent_amount);
@@ -58,13 +58,23 @@ function verifyTenantPayment(tenant) {
   const currentRentDue = advanceCoversRent ? 0 : Math.max(0, rentAmount - rentPaidThisMonth);
   const credits = num(tenant.advance_rent_balance) + num(tenant.credit_balance);
   const grossDue = arrears + currentRentDue;
-  const outstanding = Math.max(0, grossDue - credits);
+  const legacyOutstanding = Math.max(0, grossDue - credits);
+  // Evidence-backed corrections take precedence for the scoped tenant cases;
+  // all other tenants keep the established broadcast eligibility arithmetic.
+  const ctx = tenant?.tenant_code && corrections ? corrections.get(tenant.tenant_code) : null;
+  const corrected = !!(ctx && ctx.status);
+  const outstanding = corrected ? ctx.final_outstanding : legacyOutstanding;
   const isFullyPaid = outstanding <= 0;
+  const status = corrected
+    ? (ctx.status === 'PAID' ? 'Fully Paid' : ctx.status === 'PARTIAL' ? 'Partially Paid' : 'Unpaid')
+    : (isFullyPaid ? 'Fully Paid' : (rentPaidThisMonth > 0 ? 'Partially Paid' : 'Unpaid'));
   return {
     billingMonth, arrears, currentRent: currentRentDue, rentAmount,
     paymentsReceived: rentPaidThisMonth, credits, grossDue, outstanding,
-    isFullyPaid, advanceCoversRent,
-    status: isFullyPaid ? 'Fully Paid' : (rentPaidThisMonth > 0 ? 'Partially Paid' : 'Unpaid'),
+    outstanding_before_correction: legacyOutstanding,
+    correction_adjustment: corrected ? ctx.adjustment_total : 0,
+    final_outstanding_context: corrected ? ctx : null,
+    isFullyPaid, advanceCoversRent, status,
   };
 }
 
@@ -148,9 +158,12 @@ router.post('/send', async (req, res) => {
     // Active tenants only (Vacant excluded). Payment reminders exclude anyone whose
     // rent obligation is fully settled (paid OR advance-covered) - never remind a
     // paid tenant. General notices reach every active tenant regardless of payment.
-    const verified = tenants
-      .filter((t) => (t.status || '') !== 'Vacant')
-      .map((t) => ({ tenant: t, fin: verifyTenantPayment(t) }));
+    const corrections = await store.getFinalOutstandingCorrections(new Date().toISOString().slice(0, 7));
+    const activeTenants = tenants.filter((t) => (t.status || '') !== 'Vacant');
+    const verified = await Promise.all(activeTenants.map(async (t) => ({
+      tenant: t,
+      fin: await verifyTenantPayment(t, corrections),
+    })));
     const eligible = isPaymentReminder ? verified.filter((v) => !v.fin.isFullyPaid) : verified;
     const excluded = isPaymentReminder ? verified.filter((v) => v.fin.isFullyPaid) : [];
     const summary = {
@@ -199,7 +212,7 @@ router.post('/send', async (req, res) => {
       // reminders, drop anyone who has since fully settled (never remind a paid
       // tenant). General notices send to all eligible regardless of payment.
       const freshTenant = (v.tenant.id ? await store.getTenant(v.tenant.id) : null) || v.tenant;
-      const fin = verifyTenantPayment(freshTenant);
+      const fin = await verifyTenantPayment(freshTenant, corrections);
       if (isPaymentReminder && fin.isFullyPaid) { removedOnRecheck++; continue; }
       const tenant = freshTenant;
       const house = tenant?.house_id ? await store.getHouse(tenant.house_id) : null;

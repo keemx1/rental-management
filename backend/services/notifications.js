@@ -30,27 +30,41 @@ async function detect() {
   const alerts = [];
   const t = today();
 
-  // A. Tenant rent arrears / partial balances (dashboard arithmetic)
+  // A. Tenant rent arrears / partial balances (dashboard arithmetic, with the
+  // same evidence-gated final outstanding used by the profile and dashboard).
   try {
+    const corrections = await store.getFinalOutstandingCorrections(t.slice(0, 7));
+    const correctedCodes = [...corrections.keys()].filter((code) => corrections.get(code)?.status);
     const rows = (await query(
       `SELECT tenant_code, name, property_name, arrears, rent_amount, rent_paid_this_month, rent_due_date::text AS rent_due_date, status
          FROM tenants
-        WHERE status <> 'Vacant' AND arrears > 0
-        ORDER BY arrears DESC LIMIT 25`
+        WHERE status <> 'Vacant' AND (arrears > 0 OR tenant_code = ANY($1::text[]))
+        ORDER BY arrears DESC, tenant_code ASC LIMIT 25`,
+      [correctedCodes]
     )).rows;
     for (const r of rows) {
       const remaining = Math.max(0, Number(r.rent_amount || 0) - Number(r.rent_paid_this_month || 0));
+      const baseBalance = round2(Number(r.arrears) + remaining);
+      const ctx = corrections.get(r.tenant_code);
+      const corrected = !!(ctx && ctx.status);
+      const balance = corrected ? round2(ctx.final_outstanding) : baseBalance;
+      // A settled tenant must no longer raise a stale arrears alert.
+      if (balance <= 0) continue;
       alerts.push(alert('overdue', 'tenant_arrears', `arrears:${r.tenant_code}`,
         `Rent arrears — ${r.name}`,
         {
           issue_type: 'Tenant rent arrears',
           property: r.property_name || '', unit: r.tenant_code, party: r.name,
-          amount: Number(r.arrears), due_date: r.rent_due_date || null,
-          balance: round2(Number(r.arrears) + remaining),
-          reason: `Arrears of KES ${Number(r.arrears).toLocaleString()} carried on the tenant account`,
+          amount: balance, due_date: r.rent_due_date || null,
+          balance,
+          balance_before_correction: baseBalance,
+          final_outstanding_context: corrected ? ctx : null,
+          reason: corrected
+            ? `Audited outstanding balance of KES ${balance.toLocaleString()} (before correction KES ${baseBalance.toLocaleString()})`
+            : `Arrears of KES ${Number(r.arrears).toLocaleString()} carried on the tenant account`,
           status: r.status, action: 'Review the tenant ledger and collect or correct the balance.',
         },
-        Number(r.arrears), { kind: 'tenant', id: r.tenant_code }));
+        balance, { kind: 'tenant', id: r.tenant_code }));
     }
   } catch (_) {}
 

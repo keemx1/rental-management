@@ -175,19 +175,27 @@ function validateEnhancedReportSync(data, workbook = null) {
       && lines(u.transaction_ref) === count
       && lines(u.payment_date) === payments.filter((p) => p.payment_date).length;
   }), 'receipt/reference/date cells list every individual payment on its own line');
+  const cashRentPaid = (u) => Number(u.rent_paid_cash ?? u.rent_paid);
+  const cashPriorCredit = (u) => Number(u.prior_credit_cash ?? u.prior_credit);
   add('rent_paid_breakdown_identity', units.every((u) => close(
-    u.rent_paid,
-    (u.payments || []).reduce((s, p) => s + Number(p.qualifying_amount || 0), 0) + Number(u.prior_credit || 0)
-  )), 'consolidated Rent Paid equals the exact breakdown total');
+    cashRentPaid(u),
+    (u.payments || []).reduce((s, p) => s + Number(p.qualifying_amount || 0), 0) + cashPriorCredit(u)
+  )), 'consolidated cash Rent Paid equals the exact breakdown total; audited corrections stay separate');
   add('status_consistent', units.every((u) => {
     if (u.status === 'VACANT' || u.status === 'BOOKED') return true;
     const bal = Number(u.balance || 0);
-    const paid = (u.payments || []).reduce((s, p) => s + Number(p.qualifying_amount || 0), 0) + Number(u.prior_credit || 0);
+    const paid = Number(u.rent_paid || 0);
     const expected = bal < -0.005 ? 'OVERPAYMENT'
       : bal <= 0.005 ? 'CLEARED'
         : (paid > 0 ? 'PARTIALLY PAID' : 'UNPAID');
     return u.status === expected;
   }), 'CLEARED / PARTIALLY PAID / OVERPAYMENT reflect the real balance');
+  add('final_outstanding_context_traceable', units.every((u) => {
+    if (u.status === 'VACANT' || u.status === 'BOOKED') return true;
+    const ctx = u.final_outstanding_context;
+    return !!ctx && close(ctx.signed_balance, u.balance)
+      && close(ctx.final_outstanding, Math.max(0, Number(u.balance || 0)));
+  }), 'scoped corrections remain traceable to receipt/allocation/audit evidence');
   add('work_invoice_order_canonical', isCanonicalOrder(data.work_summary || [], {
     propertyOf: (r) => r.property_name || '',
     unitOf: (r) => r.unit || '',
@@ -311,8 +319,9 @@ function validateEnhancedReportSync(data, workbook = null) {
       bdSum += applied;
       if (!String(row.getCell(3).value || '').trim() || !String(row.getCell(4).value || '').trim()) complete = false;
     }
-    add('breakdown_total_matches', close(bdSum, summary.total_rent_paid) && close(resultOf(main.getRow(bdTotal).getCell(7)), summary.total_rent_paid),
-      `breakdown ${bdSum} vs Rent Paid ${num(summary.total_rent_paid)}`);
+    const effectiveTotal = num(summary.total_rent_paid ?? summary.total_rent_paid_cash);
+    add('breakdown_total_matches', close(bdSum, effectiveTotal) && close(resultOf(main.getRow(bdTotal).getCell(7)), effectiveTotal),
+      `breakdown ${bdSum} vs effective Rent Paid ${effectiveTotal}`);
     add('breakdown_details_complete', bdDetailRows > 0 && complete, `${bdDetailRows} individual payment line(s)`);
   } else {
     add('breakdown_total_matches', false, 'breakdown section missing');
@@ -329,8 +338,10 @@ function validateEnhancedReportSync(data, workbook = null) {
     let qualifyingSum = 0;
     for (let n = 5; n <= history.rowCount; n++) qualifyingSum += num(history.getRow(n).getCell(17).value);
     add('payment_history_row_count', phRows === f.payments, `${phRows} rows vs ${f.payments} recorded payments`);
-    add('payment_history_qualifying_sum', close(qualifyingSum, summary.total_rent_paid) || phTotal === null,
-      `${qualifyingSum} vs ${num(summary.total_rent_paid)}`);
+    const cashTotal = num(summary.total_rent_paid_cash ?? summary.total_rent_paid);
+    const priorCreditCash = units.reduce((s, u) => s + num(u.prior_credit_cash ?? 0), 0);
+    add('payment_history_qualifying_sum', close(qualifyingSum + priorCreditCash, cashTotal),
+      `${qualifyingSum} payments + ${priorCreditCash} prior credit vs cash ${cashTotal}`);
   } else {
     add('payment_history_row_count', false, 'worksheet missing');
     add('payment_history_qualifying_sum', false, 'worksheet missing');
