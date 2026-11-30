@@ -59,8 +59,15 @@ router.get('/:id/dashboard', async (req, res) => {
       const rentPaid = Number(t.rent_paid_this_month || 0);
       const arrears = Number(t.arrears || 0);
       let payment_state = 'Unpaid';
+      const depositAmount = Number(t.deposit_amount || 0);
+      const depositPaid = Number(t.deposit_paid || 0);
+      // Deposit-only occupancies (no monthly rent) are PAID once the required
+      // deposit is fully received and nothing else is owed.
+      const depositOnlyPaid = rentAmount <= 0 && depositAmount > 0 && depositPaid >= depositAmount;
       if (arrears > 0) {
         payment_state = 'Arrears';
+      } else if (depositOnlyPaid) {
+        payment_state = 'Paid';
       } else if (rentAmount > 0 && rentPaid >= rentAmount) {
         payment_state = 'Paid';
       } else if (rentPaid > 0) {
