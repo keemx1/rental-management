@@ -240,6 +240,12 @@ export const api = {
   sendExitInvoice(id, phone_number) {
     return request(`/exit-invoices/${id}/send`, { method: 'POST', body: JSON.stringify({ mode: 'send', phone_number }) });
   },
+  // mode:'both' sends via WhatsApp AND returns the PDF in the same response,
+  // so one round trip does both. Passing mode:'download' here would silently
+  // skip the send while the UI still claims the invoice was sent.
+  bothExitInvoice(id, phone_number) {
+    return blobRequest(`/exit-invoices/${id}/send`, { mode: 'both', phone_number });
+  },
   archives(params = {}) {
     const qs = new URLSearchParams(params).toString();
     return request(`/archive${qs ? `?${qs}` : ''}`);

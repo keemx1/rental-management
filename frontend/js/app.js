@@ -2950,7 +2950,11 @@ async function runExitInvoiceAction(mode) {
   setEiStatusMsg(mode === 'download' ? 'Generating exit invoice PDF…' : mode === 'both' ? 'Sending and generating exit invoice…' : 'Sending exit invoice via WhatsApp…');
   try {
     if (mode === 'download' || mode === 'both') {
-      const result = await api.downloadExitInvoice(id);
+      // 'both' must send AND download — a single mode:'both' round trip does
+      // both (the server sends via WhatsApp, then streams the PDF).
+      const result = mode === 'both'
+        ? await api.bothExitInvoice(id)
+        : await api.downloadExitInvoice(id);
       if (result.blob) {
         const url = URL.createObjectURL(result.blob);
         const a = document.createElement('a');
