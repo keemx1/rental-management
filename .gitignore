@@ -32,6 +32,18 @@ test.js
 test_invoices.js
 _watchdog.ps1
 
+# Windows-only auto-start scripts, neutralised 2026-12-02 (a leftover watchdog
+# was respawning backend/server.js next to the VPS copy, causing the WhatsApp
+# 440 connectionReplaced storm). Verbatim copies live in
+# docs/migration/windows-auto-start-backup/ for restoration.
+_startup.ps1.disabled
+_watchdog.ps1.disabled
+# …but the committed backups must stay trackable despite the _watchdog.ps1 rule
+!docs/migration/windows-auto-start-backup/_watchdog.ps1
+
+# OpenCode session-transfer export (copy target — transcript + git bundle)
+docs/session-transfer/
+
 # Runtime artifacts — generated documents & WhatsApp session keys (never commit)
 backend/storage/documents/
 backend/whatsapp/sessions/

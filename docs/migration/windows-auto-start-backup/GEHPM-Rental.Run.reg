@@ -1,0 +1,4 @@
+Windows Registry Editor Version 5.00
+
+[HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run]
+"GEHPM-Rental"="powershell -ExecutionPolicy Bypass -WindowStyle Hidden -File "C:\\apps\\rental_messaging\\_startup.ps1""
