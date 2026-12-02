@@ -120,6 +120,7 @@ router.get('/:id/pdf', async (req, res) => {
     const doc = (await require('../config/database').query(
       `SELECT * FROM documents WHERE id = $1`, [inspection.document_id]
     )).rows[0];
+    if (doc) doc.file_path = require('../services/docPath').resolveDocPath(doc.file_path);
     if (!doc || !doc.file_path || !fs.existsSync(doc.file_path)) {
       return res.status(404).json({ error: 'PDF file not found on disk' });
     }

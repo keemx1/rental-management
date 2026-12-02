@@ -1,0 +1,191 @@
+PENDING CORRECTIONS — DO NOT START UNTIL AFTER VPS MIGRATION
+Generated: 2026-12-01 after December rollover (06:00 Nairobi)
+
+====================================================
+1. EX005 — RECEIPT AMOUNT AND CUMULATIVE ALLOCATION
+====================================================
+Receipt GEHPM-RCT-202611-006008 shows KES 31,200 in the database (overpayment 29,500).
+User instruction says KES 1,200.
+Need user confirmation which is correct.
+
+If KES 1,200:
+- Garbage: KES 200
+- Existing brought-forward credit: KES 200
+- Additional December advance: KES 1,000
+- Agreement fee excluded (already paid)
+- December: KES 31,000 rent + KES 200 garbage = KES 31,200 due, KES 1,000 available, KES 30,200 outstanding
+
+If KES 31,200:
+- December fully paid (rent 31,000 + garbage 200 = 31,200)
+- Advance remaining 0
+
+Also reconcile the separate KES 200 payment from 11 November toward December.
+Do not duplicate existing credit.
+
+====================================================
+2. EX304 — RECEIPT 003208 RENTAL PERIOD
+====================================================
+Receipt GEHPM-RCT-202611-003208, KES 40,000, dated 26 September 2026, billed to November.
+User says it does not belong to November.
+Need user to specify which period it belongs to so billing_period can be corrected.
+
+Current state (after rollover):
+- rent_paid_this_month: 800 (December credit)
+- advance_rent_balance: 800
+- advance_rent_until: 2026-12-02
+- arrears: 0
+
+November receipt 003209 (KES 41,000) correctly covers November (40,000 + 200).
+Keep the 28 November reconciliation correction.
+
+====================================================
+3. BH22 — WATER RATE VERIFICATION
+====================================================
+Water invoice GEHPM-WTR-202611-000353: 6 units at KES 200 = KES 1,200.
+Need verify KES 200 per unit is the correct rate for property 200 (BH22).
+If correct, update regression expectation from 1,400 to 2,600.
+If incorrect, correct the invoice first.
+
+BH22 after rollover: arrears 200 (garbage not paid), water_charge_paid 3000.
+
+====================================================
+4. WATER INVOICES SENT TODAY (50 invoices)
+====================================================
+26 invoices for Blue Gum (house 200), 24 for Sunrise (house 201).
+All marked "Sent" status.
+Already delivered to tenants.
+Decision needed: leave as-is or void/unsent?
+Process in December after rollover (per user instruction #6).
+
+====================================================
+5. ADVANCE MODEL FIX (SYSTEM-WIDE)
+====================================================
+Root cause: approval adds new overpayment to stored advance balance without
+removing credit already utilised for a previous month. This causes double-counting.
+
+Fix: implement three-value model:
+1. Total advance received
+2. Advance already utilised
+3. Remaining available advance
+
+Deduct allocated amount from available balance when allocated to a month.
+Previously utilised credit must never be counted again.
+
+Use B5 as baseline test case, then verify other tenants with advance payments.
+
+Do not apply until after rollover verification is complete.
+
+====================================================
+6. B5 RECEIPT PDF REGENERATION
+====================================================
+Can only be done after:
+- Advance model fix is verified
+- Stored receipt data is confirmed correct
+- Payment allocation is confirmed correct
+
+Regenerate PDF preserving original receipt number (GEHPM-RCT-202611-006005).
+Do not create duplicate transaction or receipt.
+Must reflect: November allocation, December credit (3,250), outstanding December (3,250).
+
+====================================================
+7. PRIORITY 3 — PAYBILL AND ACCOUNT VALIDATION
+====================================================
+System-wide audit of all payment configurations across every property.
+Verify correct Paybill numbers and account numbers for each property and unit.
+Use EX504 as verification example (Paybill 544600, Account 872687#EX504).
+Do not invent payment details.
+
+====================================================
+8. PRIORITY 4 — READ-ONLY 11 BUTTON AUDIT
+====================================================
+Audit 10 Property Ledger Dashboard buttons + 1 Tenant Dashboard receipt button.
+Read-only, no data modification.
+Special focus: Receipt button in Tenant Dashboard Payment History not working
+for GEHPM-RCT-202611-003340 and GEHPM-RCT-202610-000811.
+
+====================================================
+9. PRIORITY 5 — FADED COLOUR RESTORATION
+====================================================
+Restore faded/washed-out UI elements across the entire system.
+Use existing properly displayed folders as reference.
+Do not change colour scheme or design identity.
+
+====================================================
+10. PRIORITY 6 — DUPLICATE ACTION PREVENTION
+====================================================
+Implement centralized duplicate-action prevention:
+- Processing state on click
+- Button disabling during processing
+- Idempotency keys
+- Server-side duplicate detection
+- Safe retry mechanisms
+
+System-wide, all modules.
+
+====================================================
+11. HOUSES DASHBOARD MONTHLY STATUS
+====================================================
+Already committed (v118): three-state rule (PAID/PARTIAL/UNPAID).
+Deposit-only tenants show PAID when deposit fully settled.
+Need to verify after rollover that counts are correct.
+
+====================================================
+12. TENANT DASHBOARD COMPLETE FINANCIAL POSITION
+====================================================
+Verify all components are displayed separately:
+- Rent due/paid, garbage, water, penalties, arrears, advance, credits,
+  unallocated payments, outstanding, payment history and receipts.
+Need review of current implementation.
+
+====================================================
+13. REGRESSION TEST
+====================================================
+Full suite run 2026-12-02: 49 suites, 45 green.
+
+FAILING (all pre-existing / data-driven — verified NOT caused by the
+document path resolver fix by re-running with the fix stashed:
+
+  test_final_outstanding_corrections.js
+    Now fails FIRST on C201 (35,600 vs hardcoded 5,400) before reaching
+    BH22. Cause: the suite hardcodes PERIOD='2026-11' expectations, and the
+    2026-12-01 rollover closed November. C201 rent is 30,000 and was paid in
+    full on 2026-11-04; post-rollover rent_paid_this_month is 0 (December)
+    and status is Overdue. Expected values are stale, not the code.
+    Original BH22 issue (2,600 vs 1,400) is still queued behind it — see
+    item 3.
+
+  test_ma9_payment_balance.js (7 passed, 7 failed)
+    Same rollover drift: expects arrears 16,000 / balance 24,500 for
+    November, live values are arrears 24,500 / balance 33,000.
+    IDENTICAL failures with and without the path fix (proven via git stash).
+
+  test_deposit_refund_utilization.js (48 passed, 1 failed)
+    Fails check 25 "destination tenant statement updated with the
+    utilization". IDENTICAL with and without the path fix.
+
+  test_dashboard_metrics.js — FALSE ALARM, prints "ALL ASSERTIONS PASSED"
+    rather than "N passed, M failed". Not a failure.
+
+Action: after the migration settles, re-baseline these expectations against
+post-rollover data, then verify BH22 water rate (item 3) and re-run the
+full suite.
+
+====================================================
+14. VPS MIGRATION
+====================================================
+Pending. See docs/DEPLOY_COOLIFY.md for full instructions.
+- Create VPS (8GB, Ubuntu 24.04)
+- Install Coolify
+- Connect GitHub
+- Copy data (PDFs, WhatsApp sessions, uploads, agreements inbox)
+- Cutover after rollover verification
+- Rollback plan documented
+
+====================================================
+NOTES
+====================================================
+- All receipts, payment references, dates and transaction histories must be preserved.
+- No live messages should be sent during any correction.
+- Fixture sweep must remain clean.
+- v118 is the current committed version (commit cd27748).
+- message_logs baseline was 3428 before v118; now 3504 due to real tenant activity.

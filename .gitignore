@@ -42,3 +42,7 @@ tests/report_samples/
 # Agreements inbox drop folders (uploaded PDFs live outside git)
 agreements_inbox/
 agreements_inbox_test/
+
+# One-off migration archives (multi-GB data transfers — never commit)
+*.tar.gz
+*.tgz

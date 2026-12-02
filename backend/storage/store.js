@@ -3,6 +3,10 @@
  */
 const crypto = require('crypto');
 const { query, pool } = require('../config/database');
+// Maps stored document file_path values (originally written on the Windows
+// host) onto a path that exists on this machine. Read-only: never rewrites DB
+// rows, so receipt identity and local Windows runs are untouched.
+const { resolveDocPath } = require('../services/docPath');
 const {
   auditUnitSequence,
   sortUnitRecords,
@@ -3353,7 +3357,9 @@ async function getDocument(id) {
      WHERE d.id = $1`,
     [id]
   );
-  return res.rows[0] || null;
+  const row = res.rows[0] || null;
+  if (row) row.file_path = resolveDocPath(row.file_path);
+  return row;
 }
 
 // Permanent payment <-> receipt-PDF link. Prefers the payment_id recorded at
@@ -3365,13 +3371,13 @@ async function findReceiptDocument(paymentId) {  const pay = await query(`SELECT
     `SELECT * FROM documents WHERE payment_id = $1 AND doc_type = 'receipt' ORDER BY id DESC LIMIT 1`,
     [paymentId]
   );
-  if (byPay.rows[0]) return byPay.rows[0];
+  if (byPay.rows[0]) { byPay.rows[0].file_path = resolveDocPath(byPay.rows[0].file_path); return byPay.rows[0]; }
   if (p.receipt_number) {
     const byNo = await query(
       `SELECT * FROM documents WHERE doc_type = 'receipt' AND doc_number = $1 AND (tenant_code = $2 OR tenant_code IS NULL) ORDER BY id DESC LIMIT 1`,
       [p.receipt_number, p.tenant_code]
     );
-    if (byNo.rows[0]) return byNo.rows[0];
+    if (byNo.rows[0]) { byNo.rows[0].file_path = resolveDocPath(byNo.rows[0].file_path); return byNo.rows[0]; }
   }
   return null;
 }
@@ -3496,6 +3502,7 @@ async function listDocuments({ doc_type, tenant_code, house_paybill_number, from
   return {
     documents: rowsRes.rows.map(d => ({
       ...d,
+      file_path: resolveDocPath(d.file_path),
       amount: d.amount != null ? Number(d.amount) : null,
     })),
     total: Number(countRes.rows[0].total || 0),
@@ -3698,7 +3705,8 @@ async function deleteInvoiceRegister(id, actor) {
       documentRemoved = true;
       try {
         const fs = require('fs');
-        if (doc.file_path && fs.existsSync(doc.file_path)) { fs.unlinkSync(doc.file_path); fileRemoved = true; }
+        const onDisk = resolveDocPath(doc.file_path);
+        if (doc.file_path && fs.existsSync(onDisk)) { fs.unlinkSync(onDisk); fileRemoved = true; }
       } catch (_) {}
     }
   }
@@ -9306,7 +9314,7 @@ async function getTenancyArchive(id) {
     ]);
     livePayments = p.rows.map((x) => ({ ...x, payment_date: x.payment_date_text, amount: Number(x.amount) }));
     livePenalties = pe.rows.map((x) => ({ ...x, invoice_date: x.invoice_date_text, amount: Number(x.amount) }));
-    liveDocs = d.rows.map((x) => ({ ...x, amount: x.amount != null ? Number(x.amount) : null }));
+    liveDocs = d.rows.map((x) => ({ ...x, file_path: resolveDocPath(x.file_path), amount: x.amount != null ? Number(x.amount) : null }));
     refundRow = dr.rows[0] || null;
   } catch (err) {
     console.error('[Tenancy] archive live merge failed:', err.message);

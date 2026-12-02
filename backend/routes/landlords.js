@@ -280,6 +280,7 @@ router.get('/commission-invoices/:invoiceId/pdf', async (req, res) => {
     let doc = inv.document_id
       ? (await query(`SELECT * FROM documents WHERE id = $1`, [inv.document_id])).rows[0]
       : null;
+    if (doc) doc.file_path = require('../services/docPath').resolveDocPath(doc.file_path);
     if (!doc) {
       const { generateAndStoreCommissionInvoice } = require('../services/documentStore');
       doc = await generateAndStoreCommissionInvoice(inv.id);
