@@ -5181,8 +5181,14 @@ async function findTenantsForPaymentLookup({ phoneNumber, tenantCode, paybillNum
   }
 
   if (paybillNumber) {
-    conditions.push(`LOWER(h.paybill_number) = LOWER($${index++})`);
-    params.push(String(paybillNumber).trim());
+    // A message may carry the M-Pesa paybill (payment_paybill / till), or the
+    // internal property code (paybill_number). Any of them identifies the
+    // receiving property.
+    conditions.push(`(LOWER(h.paybill_number) = LOWER($${index++})
+       OR LOWER(COALESCE(h.payment_paybill, '')) = LOWER($${index++})
+       OR LOWER(COALESCE(h.till_number, '')) = LOWER($${index++}))`);
+    const v = String(paybillNumber).trim();
+    params.push(v, v, v);
   }
 
   if (!conditions.length) return [];
@@ -5194,6 +5200,9 @@ async function findTenantsForPaymentLookup({ phoneNumber, tenantCode, paybillNum
       t.house_paybill_number AS house_id,
       t.rent_due_date::text AS rent_due_date,
       h.house_name AS linked_house_name,
+      h.payment_paybill,
+      h.account_number_format,
+      h.till_number,
       '' AS linked_house_number
     FROM tenants t
     LEFT JOIN houses h ON t.house_paybill_number = h.paybill_number

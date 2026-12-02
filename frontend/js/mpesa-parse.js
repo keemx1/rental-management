@@ -12,7 +12,8 @@ function parseMpesaMessage(raw) {
   const phoneMatch = text.match(/\b(?:254|0)?7\d{8}\b/);
   const tenantCodeMatch = text.match(/\bT\d{3,}\b/i);
   const houseNumberMatch = text.match(/\b(?:house|unit)\s*[:\-]?\s*([A-Za-z0-9\-]+)\b/i);
-  const accountNumberMatch = text.match(/#([A-Z0-9]+)/i);
+  const accountNumberMatch = text.match(/#([A-Z0-9]+(?:-[A-Z0-9]+)*)/i);
+  const paybillAccountMatch = text.match(/\b(?:L|T)?(\d{4,9})#([A-Z0-9-]+)/i);
 
   // Reference: try known patterns first, then fallback
   let mpesa_reference = null;
@@ -31,10 +32,14 @@ function parseMpesaMessage(raw) {
 
   // Extract payment date from message — formats: DD/MM/YY, YYYY-MM-DD, DD/MM/YYYY, DD Mon YYYY
   let payment_date = null;
+  let date_unparsed = null;
   const dateMatchYY = text.match(/\b(\d{1,2})\/(\d{1,2})\/(\d{2})\b/);
   const dateMatchYYYYSlash = text.match(/\b(\d{1,2})\/(\d{1,2})\/(\d{4})\b/);
-  const dateMatchYYYY = text.match(/\b(\d{4})-(\d{2})-(\d{2})\b/);
+  // Strict ISO only with a real month/day ("2026-25-12" is not year-month-day).
+  const isoRaw = text.match(/\b(\d{4})-(\d{2})-(\d{2})\b/);
+  const dateMatchYYYY = isoRaw && Number(isoRaw[2]) <= 12 && Number(isoRaw[3]) <= 31 ? isoRaw : null;
   const monthNames = { jan: '01', feb: '02', mar: '03', apr: '04', may: '05', jun: '06', jul: '07', aug: '08', sep: '09', oct: '10', nov: '11', dec: '12' };
+  const monthLong = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
   const dateMatchMon = text.match(/\b(\d{1,2})\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+(\d{4})\b/i);
   if (dateMatchYYYY) {
     const [, y, m, d] = dateMatchYYYY;
@@ -43,12 +48,34 @@ function parseMpesaMessage(raw) {
     const [, d, mon, y] = dateMatchMon;
     payment_date = `${y}-${monthNames[mon.toLowerCase()]}-${d.padStart(2, '0')}`;
   } else if (dateMatchYYYYSlash) {
-    const [, d, m, y] = dateMatchYYYYSlash;
-    payment_date = `${y}-${m.padStart(2, '0')}-${d.padStart(2, '0')}`;
+    // M-Pesa uses MM/DD/YYYY but some texts are DD/MM/YYYY - detect the order by
+    // which part can be a month (>12 must be the day). Ambiguous -> MM/DD (M-Pesa).
+    const [, a, b, y] = dateMatchYYYYSlash;
+    const first = Number(a), second = Number(b);
+    const m = (first > 12 && second <= 12) ? b : a;
+    const d = (first > 12 && second <= 12) ? a : b;
+    payment_date = `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
   } else if (dateMatchYY) {
-    const [, d, m, y2] = dateMatchYY;
+    const [, a, b, y2] = dateMatchYY;
+    const first = Number(a), second = Number(b);
+    const m = (first > 12 && second <= 12) ? b : a;
+    const d = (first > 12 && second <= 12) ? a : b;
     const fullYear = Number(y2) < 100 ? 2000 + Number(y2) : Number(y2);
     payment_date = `${fullYear}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+  } else {
+    // Non-padded `YYYY-A-B` from this M-Pesa template is YEAR-DAY-MONTH (see the
+    // server parser): "2026-2-12" at 21:53 is the 2 December payment.
+    const loose = text.match(/\b(\d{4})-(\d{1,2})-(\d{1,2})\b/);
+    if (loose) {
+      const [, y, aRaw, bRaw] = loose;
+      const a = Number(aRaw), b = Number(bRaw);
+      const fmt = (m, d) => `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+      const dayFirst = a >= 1 && a <= 31 && b >= 1 && b <= 12;
+      const monthFirst = a >= 1 && a <= 12 && b >= 1 && b <= 31;
+      if (dayFirst) payment_date = fmt(b, a);
+      else if (monthFirst) payment_date = fmt(a, b);
+      else date_unparsed = loose[0];
+    }
   }
 
   let phone_number = phoneMatch ? phoneMatch[0] : null;
@@ -66,7 +93,9 @@ function parseMpesaMessage(raw) {
     payment_date,
     tenant_code: tenantCodeMatch ? tenantCodeMatch[0].toUpperCase() : null,
     house_number: houseNumberMatch ? houseNumberMatch[1] : null,
+    paybill_number: paybillAccountMatch ? paybillAccountMatch[1] : null,
     accountNumber: accountNumberMatch ? accountNumberMatch[1] : null,
+    date_unparsed,
   };
 }
 

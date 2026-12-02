@@ -375,9 +375,13 @@ function parseMpesaMessage(raw) {
 
   // Extract payment date from message — formats: DD/MM/YY, YYYY-MM-DD, DD/MM/YYYY, DD Mon YYYY
   let payment_date = null;
+  let date_unparsed = null;
   const dateMatchYY = text.match(/\b(\d{1,2})\/(\d{1,2})\/(\d{2})\b/);
   const dateMatchYYYYSlash = text.match(/\b(\d{1,2})\/(\d{1,2})\/(\d{4})\b/);
-  const dateMatchYYYY = text.match(/\b(\d{4})-(\d{2})-(\d{2})\b/);
+  // The strict ISO pattern is only accepted with a real month/day (a message can
+  // carry "2026-25-12", which is not year-month-day at all).
+  const isoRaw = text.match(/\b(\d{4})-(\d{2})-(\d{2})\b/);
+  const dateMatchYYYY = isoRaw && Number(isoRaw[2]) <= 12 && Number(isoRaw[3]) <= 31 ? isoRaw : null;
   const monthNames = { jan: '01', feb: '02', mar: '03', apr: '04', may: '05', jun: '06', jul: '07', aug: '08', sep: '09', oct: '10', nov: '11', dec: '12' };
   const dateMatchMon = text.match(/\b(\d{1,2})\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+(\d{4})\b/i);
   if (dateMatchYYYY) {
@@ -401,6 +405,25 @@ function parseMpesaMessage(raw) {
     const d = (first > 12 && second <= 12) ? a : b;
     const fullYear = Number(y2) < 100 ? 2000 + Number(y2) : Number(y2);
     payment_date = `${fullYear}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+  } else {
+    // Non-padded `YYYY-A-B` from this M-Pesa template is YEAR-DAY-MONTH —
+    // confirmed against a live message: "2026-2-12" at 21:53 was the 2 December
+    // payment. So the first part is the day and the second the month; the
+    // year-month-day reading is only used when the day-first one is impossible
+    // (a month greater than 12). Zero-padded dates stay ISO (branch above), and
+    // if this reading ever lands outside the rent cycle the existing
+    // payment_date_before_cycle / after_cycle warnings still demand a check.
+    const loose = text.match(/\b(\d{4})-(\d{1,2})-(\d{1,2})\b/);
+    if (loose) {
+      const [, y, aRaw, bRaw] = loose;
+      const a = Number(aRaw), b = Number(bRaw);
+      const fmt = (m, d) => `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+      const dayFirst = a >= 1 && a <= 31 && b >= 1 && b <= 12;
+      const monthFirst = a >= 1 && a <= 12 && b >= 1 && b <= 31;
+      if (dayFirst) payment_date = fmt(b, a);
+      else if (monthFirst) payment_date = fmt(a, b);
+      else date_unparsed = loose[0];
+    }
   }
 
   let phone_number = phoneMatch ? phoneMatch[0] : null;
@@ -420,6 +443,7 @@ function parseMpesaMessage(raw) {
     house_number: houseNumberMatch ? houseNumberMatch[1] : null,
     paybill_number: paybillAccountMatch ? paybillAccountMatch[1] : null,
     accountNumber: accountNumberMatch ? accountNumberMatch[1] : null,
+    date_unparsed,
   };
 }
 
@@ -435,20 +459,38 @@ function parseVerificationWarnings(parsed, tenant, paybillMatches = []) {
   const paymentMonth = parsed.payment_date ? String(parsed.payment_date).slice(0, 7) : null;
   if (cycle && paymentMonth && paymentMonth < cycle) {
     warnings.push({
-      code: 'payment_date_before_cycle',
+      code: 'payment_date_before_cycle', blocking: true,
       message: `Message date ${parsed.payment_date} predates the current ${cycle} rent cycle. Verify the owning tenancy/billing period before treating this as a current-cycle receipt.`,
     });
   } else if (cycle && paymentMonth && paymentMonth > cycle) {
     warnings.push({
-      code: 'payment_date_after_cycle',
+      code: 'payment_date_after_cycle', blocking: true,
       message: `Message date ${parsed.payment_date} is after the current ${cycle} rent cycle. Confirm which billing period this receipt settles.`,
     });
   }
-  if (parsed.paybill_number && !paybillMatches.some((m) => String(m.id || m.tenant_code) === String(tenant.id || tenant.tenant_code))) {
+  if (!parsed.payment_date && parsed.date_unparsed) {
     warnings.push({
-      code: 'paybill_mismatch',
-      message: `Paybill ${parsed.paybill_number} in the message is not registered for ${tenant.tenant_code}. Verify the receiving account before approval.`,
+      code: 'payment_date_unparsed', blocking: false,
+      message: `The message date "${parsed.date_unparsed}" could not be read. The receipt will be dated today — set the correct Transaction date before approval.`,
     });
+  }
+  if (parsed.paybill_number && !paybillMatches.some((m) => String(m.id || m.tenant_code) === String(tenant.id || tenant.tenant_code))) {
+    // `872687#EX102`-style tokens are ACCOUNT numbers: this system registers the
+    // receiving account as account_number_format '872687#{{TENANT_CODE}}' and the
+    // M-Pesa paybill separately (payment_paybill). The digits before '#' are the
+    // account prefix — never a paybill of their own — so they must not trigger a
+    // paybill warning when they match the tenant's registered account format.
+    const fmt = String(tenant.account_number_format || '');
+    const accountPrefix = fmt.includes('#') ? fmt.split('#')[0].trim() : '';
+    const isAccountToken = accountPrefix !== ''
+      && String(parsed.paybill_number) === accountPrefix
+      && String(parsed.accountNumber || '').trim().toUpperCase() === String(tenant.tenant_code || '').trim().toUpperCase();
+    if (!isAccountToken) {
+      warnings.push({
+        code: 'paybill_mismatch', blocking: true,
+        message: `Paybill ${parsed.paybill_number} in the message is not registered for ${tenant.tenant_code}. Verify the receiving account before approval.`,
+      });
+    }
   }
   return warnings;
 }

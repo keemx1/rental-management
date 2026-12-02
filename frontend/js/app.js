@@ -7519,6 +7519,7 @@ async function parsePaymentMessageFlow() {
   const tenantSel = document.getElementById('payment-message-tenant-select');
   const amountEl = document.getElementById('payment-message-amount');
   const refEl = document.getElementById('payment-message-ref');
+  const dateEl = document.getElementById('payment-message-date');
   const msgEl = document.getElementById('payment-generated-message');
   const copyBtn = document.getElementById('btn-copy-generated-message');
   const approveBtn = document.getElementById('btn-approve-from-message');
@@ -7533,6 +7534,7 @@ async function parsePaymentMessageFlow() {
   }
   if (amountEl) amountEl.value = '';
   if (refEl) refEl.value = '';
+  if (dateEl) { dateEl.value = ''; dateEl.disabled = true; }
   if (msgEl) msgEl.value = '';
 
   if (!raw.trim()) {
@@ -7554,6 +7556,10 @@ async function parsePaymentMessageFlow() {
 
     if (amountEl) amountEl.value = result.parsed?.amount ?? '';
     if (refEl) refEl.value = result.parsed?.mpesa_reference ?? '';
+    if (dateEl) {
+      dateEl.value = result.parsed?.payment_date || new Date().toISOString().slice(0, 10);
+      dateEl.disabled = false;
+    }
     if (msgEl) msgEl.value = result.generated_message || '';
 
     // Show outstanding Invoice Center rows auto-retrieved for this tenant.
@@ -7571,13 +7577,20 @@ async function parsePaymentMessageFlow() {
     if (hint) hint.style.color = '';
 
     // An older-dated or different-paybill M-Pesa message is NOT proof that the
-    // money belongs to this rent cycle. Block approval until management verifies.
-    if (Array.isArray(result.verification_warnings) && result.verification_warnings.length) {
-      const lines = result.verification_warnings.map(w => `• ${w.message || w.code}`).join('<br>');
+    // money belongs to this rent cycle: BLOCKING warnings stop the approval
+    // until management verifies. Fixable warnings (e.g. an ambiguous or unread
+    // transaction date) are shown so the operator corrects the field above and
+    // continues — the approval uses the Transaction date entered there.
+    const warnings = Array.isArray(result.verification_warnings) ? result.verification_warnings : [];
+    const blockingWarnings = warnings.filter((w) => w.blocking !== false);
+    if (warnings.length) {
+      const lines = warnings.map((w) => `• ${w.message || w.code}`).join('<br>');
       if (hint) {
-        hint.innerHTML = `<b>Verification required before approval</b><br>${lines}`;
+        hint.innerHTML = `${blockingWarnings.length ? '<b>Verification required before approval</b>' : '<b>Check before approval</b>'}<br>${lines}`;
         hint.style.color = '#b45309';
       }
+    }
+    if (blockingWarnings.length) {
       if (approveBtn) approveBtn.disabled = true;
       lastParsedPayment = null;
       return;
@@ -7731,7 +7744,12 @@ async function approvePaymentFromMessageFlow() {
   try {
     if (approveBtn) approveBtn.disabled = true;
     if (hint) hint.textContent = 'Approving…';
-    const result = await api.approvePaymentFromMessage({ raw_message: raw, tenant_id: tenantId });
+    const enteredDate = document.getElementById('payment-message-date')?.value || '';
+    const result = await api.approvePaymentFromMessage({
+      raw_message: raw,
+      tenant_id: tenantId,
+      payment_date: enteredDate || undefined,
+    });
     const msgEl = document.getElementById('payment-generated-message');
     if (msgEl && result.generated_message) msgEl.value = result.generated_message;
     const wa = result.whatsapp || {};
