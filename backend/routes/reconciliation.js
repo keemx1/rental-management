@@ -416,47 +416,29 @@ router.get('/units', async (req, res) => {
     const housePaybill = String(req.query.house_paybill || '').trim();
     if (!requireMonth(res, month)) return;
     if (!housePaybill) return res.status(400).json({ error: 'house_paybill is required' });
-    const report = await store.buildEnhancedMonthlyReport(month, housePaybill);
-    const units = (report.units || []).filter((u) => u.tenant_code && u.status !== 'VACANT');
-    const saves = await query(
-      `SELECT entity_id AS tenant_code, details::text AS details, created_at::text AS created_at, actor
-         FROM audit_log
-        WHERE action = 'reconciliation_allocation'
-          AND CASE WHEN details ~ '^\\s*[{[]' THEN details::jsonb->>'month' END = $1
-        ORDER BY created_at DESC, id DESC`, [month]);
-    const stateByTenant = {};
-    for (const row of saves.rows) {
-      const code = row.tenant_code;
-      if (!code || stateByTenant[code]) continue;
-      let d = {};
-      try { d = JSON.parse(row.details); } catch (_) { /* ignore */ }
-      stateByTenant[code] = {
-        state: 'RECONCILED – SAVED',
-        saved_at: row.created_at,
-        actor: row.actor,
-        fingerprint: d.fingerprint || null,
-        explanation: d.explanation || null,
-      };
-    }
-    const rows = units.map((u) => ({
-      tenant_code: u.tenant_code,
-      unit_number: u.unit_number,
-      tenant_name: u.tenant_name,
-      total_received: u.total_received,
-      rent_due: u.rent_due,
-      rent_paid: u.rent_paid,
-      outstanding: Math.max(0, Number(u.balance || 0)),
-      overpayment: Math.max(0, -Number(u.balance || 0)),
-      status: u.status,
-      reconciliation: stateByTenant[u.tenant_code] || { state: 'NOT RECONCILED' },
-    }));
-    const reconciled = rows.filter((r) => r.reconciliation.state !== 'NOT RECONCILED').length;
+    const prog = await engine.propertyProgress(month, housePaybill);
     res.json({
       month,
       house_paybill: housePaybill,
-      property_name: rows[0] ? report.units.find((u) => u.house_paybill_number === housePaybill)?.property_name || '' : '',
-      units: rows,
-      progress: { total: rows.length, reconciled, pending: rows.length - reconciled },
+      property_name: prog.property_name,
+      units: prog.units.map((u) => ({
+        ...u,
+        reconciliation: u.state === 'RECONCILED – SAVED'
+          ? { state: u.state, saved_at: u.saved_at, actor: u.saved_by }
+          : u.state === 'CONFIRMED – NO CHANGES'
+            ? { state: u.state, saved_at: u.saved_at, actor: u.saved_by }
+            : { state: u.state },
+      })),
+      progress: {
+        total: prog.progress.total,
+        reconciled: prog.progress.corrected_saved + prog.progress.confirmed_no_changes,
+        corrected_saved: prog.progress.corrected_saved,
+        confirmed_no_changes: prog.progress.confirmed_no_changes,
+        needs_verification: prog.progress.needs_verification,
+        pending: prog.progress.pending,
+        unchecked: prog.progress.unchecked,
+      },
+      closure: prog.closure,
     });
   } catch (err) {
     console.error('[reconciliation] units failed:', err);
@@ -616,6 +598,11 @@ router.post('/units/:code/save', async (req, res) => {
       },
       fingerprint,
       flags: preview.flags || [],
+      property: {
+        property_name: tenant.property_name || '',
+        house_paybill_number: tenant.house_paybill_number || '',
+        unit_number: tenant.unit_label || tenantCode,
+      },
     });
 
     // The saved report row is re-read from the live builder: it IS the authority.
@@ -639,6 +626,270 @@ router.post('/units/:code/save', async (req, res) => {
     if (code !== 500) return res.status(code).json({ error: err.message, errors: err.errors });
     console.error('[reconciliation] save failed:', err);
     res.status(500).json({ error: 'Final Approval & Save failed: ' + err.message });
+  }
+});
+
+// ── finalized months available for historical reconciliation (read-only) ─────
+router.get('/months', async (req, res) => {
+  try {
+    res.json({
+      months: await engine.finalizedMonths(),
+      current_month: new Date().toISOString().slice(0, 7),
+    });
+  } catch (err) {
+    res.status(500).json({ error: 'Month list failed: ' + err.message });
+  }
+});
+
+// ── CONFIRM RECORDS CORRECT – NO CHANGES REQUIRED ────────────────────────────
+// An attestation, not a correction: no financial record is touched. A unit that
+// already carries a saved correction cannot be "confirmed without changes".
+router.post('/units/:code/confirm', async (req, res) => {
+  try {
+    const month = String(req.body?.month || '');
+    if (!requireMonth(res, month)) return;
+    const tenantCode = req.params.code;
+    const tenant = await engine.loadTenant(tenantCode);
+    if (!tenant) return res.status(404).json({ error: 'Tenant not found' });
+    const note = String(req.body?.note || '').trim();
+    if (note.length < 5) {
+      return res.status(400).json({ error: 'A confirmation note of at least 5 characters is required' });
+    }
+    if (req.body?.confirmed !== true) {
+      return res.status(400).json({ error: 'confirmed:true is required for CONFIRM RECORDS CORRECT' });
+    }
+    const states = await engine.loadMonthStates(month);
+    const existing = states.units[tenantCode];
+    if (existing && existing.state === 'RECONCILED – SAVED') {
+      return res.status(409).json({
+        error: 'This unit already has a saved correction for the month — it is RECONCILED – SAVED, not a no-change confirmation.',
+        state: existing.state,
+      });
+    }
+    if (existing && existing.state === 'CONFIRMED – NO CHANGES') {
+      return res.json({
+        ok: true,
+        already_confirmed: true,
+        state: 'CONFIRMED – NO CHANGES',
+        confirmed_at: existing.created_at,
+        confirmed_by: existing.actor,
+        message: 'Already confirmed — no duplicate confirmation entry was created.',
+      });
+    }
+    const report = await store.buildEnhancedMonthlyReport(month, tenant.house_paybill_number || null);
+    const row = (report.units || []).find((u) => u.tenant_code === tenantCode);
+    const savedAt = new Date().toISOString();
+    await store.logAudit({
+      actor: req.user?.username || 'system',
+      action: 'reconciliation_confirmed',
+      entityType: 'tenant',
+      entityId: tenantCode,
+      details: {
+        tenant_code: tenantCode,
+        month,
+        property_name: tenant.property_name || '',
+        house_paybill_number: tenant.house_paybill_number || '',
+        unit_number: tenant.unit_label || tenantCode,
+        state: 'CONFIRMED – NO CHANGES',
+        note,
+        figures: row ? {
+          rent_due: row.rent_due, rent_paid: row.rent_paid, balance: row.balance,
+          status: row.status, total_received: row.total_received,
+          deposit: row.deposit, deposit_security: row.deposit_security, deposit_water: row.deposit_water,
+          garbage: row.garbage, water: row.water,
+        } : null,
+        records_changed: false,
+        confirmed_at: savedAt,
+      },
+    });
+    res.json({
+      ok: true,
+      already_confirmed: false,
+      tenant_code: tenantCode,
+      month,
+      state: 'CONFIRMED – NO CHANGES',
+      confirmed_at: savedAt,
+      message: 'Records confirmed correct. No financial record was created or changed.',
+    });
+  } catch (err) {
+    console.error('[reconciliation] confirm failed:', err);
+    res.status(500).json({ error: 'Confirmation failed: ' + err.message });
+  }
+});
+
+// ── CLOSE PROPERTY RECONCILIATION ───────────────────────────────────────────
+// complete    → every registered unit reconciled/confirmed (full completion)
+// exceptional → outstanding units explicitly acknowledged with a reason; NEVER
+//               represented as full reconciliation completion.
+router.post('/properties/:paybill/close', async (req, res) => {
+  try {
+    const month = String(req.body?.month || '');
+    if (!requireMonth(res, month)) return;
+    const paybill = String(req.params.paybill || '').trim();
+    const mode = String(req.body?.mode || 'complete') === 'exceptional' ? 'exceptional' : 'complete';
+    const prog = await engine.propertyProgress(month, paybill);
+    if (!prog.units.length) return res.status(404).json({ error: 'No registered units for this property and month' });
+
+    const unresolved = prog.units
+      .filter((u) => u.state === 'PENDING' || u.state.includes('FLAGGED'))
+      .map((u) => ({ unit: u.unit_number, state: u.state, flags: (u.flags || []).map((f) => f.code) }));
+    const reason = String(req.body?.reason || '').trim();
+    const note = String(req.body?.note || '').trim();
+    const acknowledged = Array.isArray(req.body?.acknowledged_units)
+      ? req.body.acknowledged_units.map((u) => String(u)) : [];
+
+    if (mode === 'complete' && unresolved.length) {
+      return res.status(422).json({
+        error: `${unresolved.length} unit(s) are still unresolved: ${unresolved.map((u) => u.unit).join(', ')}. Resolve them, or close with mode "exceptional" and acknowledge each one.`,
+        unresolved,
+        summary: prog.progress,
+      });
+    }
+    if (mode === 'exceptional') {
+      if (reason.length < 20) {
+        return res.status(400).json({ error: 'An exceptional closure requires a reason of at least 20 characters' });
+      }
+      const missing = unresolved.filter((u) => !acknowledged.includes(u.unit)).map((u) => u.unit);
+      if (missing.length) {
+        return res.status(422).json({
+          error: `Acknowledge every outstanding unit before an exceptional closure: ${missing.join(', ')}`,
+          unresolved,
+        });
+      }
+    }
+    const closedAt = new Date().toISOString();
+    await store.logAudit({
+      actor: req.user?.username || 'system',
+      action: 'reconciliation_property_closed',
+      entityType: 'property',
+      entityId: paybill,
+      details: {
+        month,
+        house_paybill_number: paybill,
+        property_name: prog.property_name,
+        mode,
+        full_completion: mode === 'complete',
+        reason: reason || null,
+        note: note || null,
+        acknowledged_units: acknowledged,
+        unresolved_units: unresolved.map((u) => u.unit),
+        summary: prog.progress,
+        closed_at: closedAt,
+      },
+    });
+    res.json({
+      ok: true,
+      month,
+      house_paybill: paybill,
+      property_name: prog.property_name,
+      mode,
+      closed: true,
+      full_completion: mode === 'complete',
+      state: mode === 'complete' ? 'PROPERTY RECONCILIATION CLOSED' : 'CLOSED WITH EXCEPTIONS',
+      summary: prog.progress,
+      unresolved,
+      message: mode === 'complete'
+        ? 'Property reconciliation closed — every registered unit processed.'
+        : 'Closed with acknowledged outstanding items. This is NOT full reconciliation completion.',
+    });
+  } catch (err) {
+    console.error('[reconciliation] property close failed:', err);
+    res.status(500).json({ error: 'Close property reconciliation failed: ' + err.message });
+  }
+});
+
+// ── final monthly reconciliation dashboard (read-only) ──────────────────────
+router.get('/monthly', async (req, res) => {
+  try {
+    const month = String(req.query.month || '');
+    if (!requireMonth(res, month)) return;
+    res.json(await engine.monthlyOverview(month));
+  } catch (err) {
+    console.error('[reconciliation] monthly failed:', err);
+    res.status(500).json({ error: 'Monthly reconciliation dashboard failed: ' + err.message });
+  }
+});
+
+// ── final monthly approval + report regeneration ────────────────────────────
+// The Enhanced Monthly Report, its Executive Summary and every dependent sheet
+// are computed live from the records, so approved corrections are already in
+// them. This records the approval and regenerates the persisted monthly
+// financial report document in place (same document row — never a duplicate).
+router.post('/monthly/approve', async (req, res) => {
+  try {
+    const month = String(req.body?.month || '');
+    if (!requireMonth(res, month)) return;
+    const note = String(req.body?.note || '').trim();
+    if (note.length < 10) {
+      return res.status(400).json({ error: 'A monthly approval note of at least 10 characters is required' });
+    }
+    if (req.body?.confirmed !== true) {
+      return res.status(400).json({ error: 'confirmed:true is required for final monthly approval' });
+    }
+    const overview = await engine.monthlyOverview(month);
+    if (overview.approved) {
+      return res.json({
+        ok: true,
+        already_approved: true,
+        state: 'MONTH RECONCILED – APPROVED',
+        approved_at: overview.approved.created_at,
+        approved_by: overview.approved.actor,
+        message: 'This month was already approved — no duplicate approval entry was created.',
+      });
+    }
+    if (!overview.ready_to_approve) {
+      const open = overview.properties.filter((p) => !p.closed).map((p) => p.property_name || p.house_paybill);
+      return res.status(422).json({
+        error: `Properties are still open: ${open.join(', ')}. Close each property reconciliation first.`,
+        open,
+        totals: overview.totals,
+      });
+    }
+    const reports = {};
+    try {
+      const reporting = require('../services/financialReporting');
+      const { generateMonthlyFinancialReportPdf } = require('../services/documentStore');
+      const mfr = await reporting.monthlyReport(month);
+      const pdf = await generateMonthlyFinancialReportPdf(mfr, req.user?.username || 'system');
+      reports.monthly_financial_report = pdf ? pdf.filename : null;
+    } catch (err) {
+      reports.monthly_financial_report_error = err.message;
+    }
+    reports.enhanced_monthly_report = 'computed live from the approved records';
+    reports.executive_summary = 'computed live from the approved records';
+    const approvedAt = new Date().toISOString();
+    await store.logAudit({
+      actor: req.user?.username || 'system',
+      action: 'reconciliation_month_approved',
+      entityType: 'report_month',
+      entityId: month,
+      details: {
+        month,
+        state: 'MONTH RECONCILED – APPROVED',
+        note,
+        totals: overview.totals,
+        properties: overview.properties.map((p) => ({
+          house_paybill: p.house_paybill,
+          property_name: p.property_name,
+          mode: p.closed_mode,
+          summary: p.progress,
+        })),
+        reports,
+        approved_at: approvedAt,
+      },
+    });
+    res.json({
+      ok: true,
+      month,
+      state: 'MONTH RECONCILED – APPROVED',
+      approved_at: approvedAt,
+      totals: overview.totals,
+      reports,
+      message: 'Monthly reconciliation approved. The Enhanced Monthly Report and Executive Summary now serve the approved corrected records.',
+    });
+  } catch (err) {
+    console.error('[reconciliation] monthly approve failed:', err);
+    res.status(500).json({ error: 'Final monthly approval failed: ' + err.message });
   }
 });
 

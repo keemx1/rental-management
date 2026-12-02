@@ -30,6 +30,7 @@ const CATEGORIES = [
   { key: 'penalty', bd: 'penaltySettled', label: 'Penalty' },
   { key: 'arrears', bd: 'arrearsSettled', label: 'Arrears brought forward' },
   { key: 'agreement', bd: 'agreementSettled', label: 'Agreement fee' },
+  { key: 'other', bd: 'otherSettled', label: 'Other applicable charges' },
   { key: 'advance', bd: 'overpayment', label: 'Advance / overpayment' },
 ];
 const CATEGORY_KEYS = CATEGORIES.map((c) => c.key);
@@ -211,6 +212,13 @@ function snapshotPlan(payments, allocByPayment, charges, openingArrears) {
     agreement: 'remainingAgreement',
   };
   const cumulative = Object.fromEntries(Object.values(slotOf).map((k) => [k, 0]));
+  cumulative.otherSettled = 0;
+  // "Other applicable charges" has no slot in the monthly row: its outstanding
+  // baseline is what the stored snapshots recorded at the start of the chain.
+  const otherBaseline = payments.reduce((m, p) => {
+    const b = parseBd(p.allocation_breakdown);
+    return Math.max(m, num(b.remainingOther ?? b.otherBefore ?? 0));
+  }, 0);
   for (const p of ordered) {
     const alloc = allocByPayment[p.id] || {};
     const chain = {};
@@ -221,7 +229,8 @@ function snapshotPlan(payments, allocByPayment, charges, openingArrears) {
     // Untouched service slots keep their stored values (never invented here).
     const before = parseBd(p.allocation_breakdown);
     chain.remainingMaintenance = money(before.remainingMaintenance || 0);
-    chain.remainingOther = money(before.remainingOther || 0);
+    cumulative.otherSettled += money(alloc.other || 0);
+    chain.remainingOther = money(Math.max(0, otherBaseline - cumulative.otherSettled));
     chain.remainingBalance = money(Object.entries(chain)
       .filter(([k]) => k.startsWith('remaining') && k !== 'remainingBalance')
       .reduce((s, [, v]) => s + v, 0));
@@ -439,12 +448,12 @@ async function buildCase(tenantCode, month) {
     throw err;
   }
   const housePaybill = tenant.house_paybill_number || null;
-  const [report, payments, waterInvoices, penalties, reconState] = await Promise.all([
+  const [report, payments, waterInvoices, penalties, monthStates] = await Promise.all([
     store.buildEnhancedMonthlyReport(month, housePaybill),
     loadPeriodPayments(tenantCode, month),
     loadWaterInvoices(tenantCode, month),
     loadPenalties(tenantCode, month),
-    loadReconciliationState(tenantCode, month),
+    loadMonthStates(month),
   ]);
   const original = reportRowFor(report, tenantCode);
   if (!original) {
@@ -522,7 +531,12 @@ async function buildCase(tenantCode, month) {
       allocations: currentAlloc[p.id],
     })),
     consolidated,
-    reconciliation: reconState,
+    reconciliation: {
+      state: (monthStates.units[tenantCode] || {}).state || 'PENDING',
+      record: monthStates.units[tenantCode] || null,
+      saves: (monthStates.units[tenantCode] || {}).state === 'RECONCILED – SAVED'
+        ? [monthStates.units[tenantCode]] : [],
+    },
     categories: CATEGORIES,
   };
 }
@@ -712,6 +726,261 @@ function buildFlags({ tenant, month, original, corrected, consolidated, waterInv
   return flags;
 }
 
+// ── property / month workflow state ─────────────────────────────────────────
+//
+// States per unit for a reporting month:
+//   RECONCILED – SAVED          audited correction applied (reconciliation_allocation)
+//   CONFIRMED – NO CHANGES      management attested the records (reconciliation_confirmed)
+//   FLAGGED – NEEDS VERIFICATION  pending, and the records carry data flags
+//   PENDING                     not yet processed
+// Property closure and month approval are their own audited records.
+
+const STATE_ACTIONS = ['reconciliation_allocation', 'reconciliation_confirmed',
+  'reconciliation_property_closed', 'reconciliation_month_approved'];
+
+async function loadMonthStates(month) {
+  const r = await query(
+    `SELECT id, actor, action, entity_id AS tenant_code, details::text AS details, created_at::text AS created_at
+       FROM audit_log
+      WHERE action IN ('reconciliation_allocation', 'reconciliation_confirmed',
+        'reconciliation_property_closed', 'reconciliation_month_approved')
+        AND CASE WHEN details ~ '^\\s*[{[]' THEN details::jsonb->>'month' END = $1
+      ORDER BY created_at DESC, id DESC`, [month]);
+  const units = {};
+  const propertyClosures = {};
+  const monthApprovals = [];
+  for (const row of r.rows) {
+    let d = {};
+    try { d = JSON.parse(row.details); } catch (_) { /* keep raw */ }
+    const entry = { id: row.id, actor: row.actor, created_at: row.created_at, details: d };
+    if (row.action === 'reconciliation_property_closed') {
+      const key = String(d.house_paybill_number || '');
+      if (!propertyClosures[key]) propertyClosures[key] = entry;
+      continue;
+    }
+    if (row.action === 'reconciliation_month_approved') {
+      monthApprovals.push(entry);
+      continue;
+    }
+    const code = String(d.tenant_code || row.tenant_code || '');
+    if (!code) continue;
+    const state = row.action === 'reconciliation_allocation' ? 'RECONCILED – SAVED' : 'CONFIRMED – NO CHANGES';
+    // Latest record wins; a corrected unit stays "saved" even if also confirmed.
+    if (!units[code] || (units[code].state !== 'RECONCILED – SAVED' && state === 'RECONCILED – SAVED')) {
+      units[code] = { state, ...entry };
+    }
+  }
+  return { units, propertyClosures, monthApprovals };
+}
+
+/**
+ * Data-integrity flags for a unit that has not yet been reconciled. These are
+ * NOT adjustments — they tell management where the records need checking.
+ * `blocking` flags justify "requires further verification"; advisory ones are
+ * disclosed without holding up closure.
+ */
+function unitFlags({ row, receipts, tenant }) {
+  const flags = [];
+  const unallocated = money(receipts.reduce((s, x) => {
+    const allocated = CATEGORY_KEYS.reduce((a, k) => a + money(x.allocations[k]), 0);
+    return s + Math.max(0, money(num(x.amount) - allocated));
+  }, 0));
+  if (Math.abs(unallocated) >= 0.01) {
+    flags.push({
+      code: 'unallocated_money', blocking: true,
+      message: `KES ${unallocated} of receipt money is not allocated to any category.`,
+    });
+  }
+  const adjustments = row?.final_outstanding_context?.adjustments || [];
+  if (adjustments.length) {
+    flags.push({
+      code: 'evidence_adjustments', blocking: true,
+      message: `Report figures depend on evidence-gated adjustments (${adjustments.map((a) => a.kind).join(', ')}).`,
+    });
+  }
+  const overpayment = Math.max(0, -num(row?.balance));
+  const recordedAdvance = money(receipts.reduce((s, x) => s + money(x.allocations.advance), 0));
+  if (overpayment > 0.005 && recordedAdvance <= 0.005 && num(row?.prior_credit) <= 0.005
+      && num(tenant?.credit_balance) <= 0.005 && num(tenant?.advance_rent_balance) <= 0.005) {
+    flags.push({
+      code: 'unresolved_overpayment', blocking: true,
+      message: `Overpayment of KES ${overpayment} with no credit or advance record behind it.`,
+    });
+  }
+  if (num(row?.water) > num(row?.water_collected) + 0.01) {
+    flags.push({
+      code: 'water_invoice_unsettled', blocking: false,
+      message: `Water charged KES ${money(row.water)} but only KES ${money(row.water_collected)} allocated — verify the water invoice.`,
+    });
+  }
+  return flags;
+}
+
+/** Raw period payments (all allocation keys) for a property — or the whole month. */
+async function loadMonthPayments(month, housePaybill) {
+  const { start, end } = periodWindow(month);
+  let sql = `SELECT p.id, p.tenant_code, p.amount, p.payment_type, p.allocation_breakdown
+       FROM payments p JOIN tenants t ON p.tenant_code = t.tenant_code
+      WHERE p.status = 'Approved'
+        AND (p.billing_period = $1
+          OR ((p.billing_period IS NULL OR p.billing_period = '') AND p.payment_date >= $2 AND p.payment_date < $3))`;
+  const params = [month, start, end];
+  if (housePaybill) {
+    params.push(String(housePaybill));
+    sql += ` AND t.house_paybill_number = $4`;
+  }
+  sql += ` ORDER BY p.tenant_code, p.payment_date, p.id`;
+  const r = await query(sql, params);
+  return r.rows;
+}
+
+/** Per-unit reconciliation rows from a report + payments + saved states. */
+function buildUnitRows(reportUnits, payments, states) {
+  const byTenant = {};
+  for (const p of payments) {
+    if (!byTenant[p.tenant_code]) byTenant[p.tenant_code] = [];
+    byTenant[p.tenant_code].push({
+      id: p.id, amount: p.amount, payment_type: p.payment_type,
+      allocations: categoriesOf(parseBd(p.allocation_breakdown), p.amount, p.payment_type),
+    });
+  }
+  const rows = [];
+  for (const u of (reportUnits || [])) {
+    if (!u.tenant_code || u.status === 'VACANT' || u.status === 'BOOKED') continue;
+    const receipts = byTenant[u.tenant_code] || [];
+    const saved = states[u.tenant_code];
+    const flags = saved ? [] : unitFlags({ row: u, receipts, tenant: null });
+    const blocking = flags.filter((f) => f.blocking);
+    const state = saved ? saved.state
+      : (blocking.length ? 'FLAGGED – NEEDS VERIFICATION' : 'PENDING');
+    rows.push({
+      tenant_code: u.tenant_code,
+      unit_number: u.unit_number,
+      tenant_name: u.tenant_name,
+      house_paybill_number: u.house_paybill_number || '',
+      outstanding: Math.max(0, num(u.balance)),
+      overpayment: Math.max(0, -num(u.balance)),
+      total_received: num(u.total_received),
+      report_status: u.status,
+      state,
+      saved_at: saved ? saved.created_at : null,
+      saved_by: saved ? saved.actor : null,
+      flags,
+    });
+  }
+  return rows;
+}
+
+function summariseRows(rows) {
+  const count = (state) => rows.filter((x) => x.state === state).length;
+  const savedCount = count('RECONCILED – SAVED');
+  const confirmedCount = count('CONFIRMED – NO CHANGES');
+  const flaggedCount = count('FLAGGED – NEEDS VERIFICATION');
+  return {
+    total: rows.length,
+    corrected_saved: savedCount,
+    confirmed_no_changes: confirmedCount,
+    needs_verification: flaggedCount,
+    pending: rows.length - savedCount - confirmedCount,
+    unchecked: rows.filter((x) => x.state === 'PENDING' || x.state.includes('FLAGGED')).map((x) => x.unit_number),
+  };
+}
+
+/**
+ * Property reconciliation dashboard: every registered unit of the property with
+ * its state, plus the five progress counters. Units of other properties can
+ * never appear (rows come from the property-scoped report and payment query).
+ */
+async function propertyProgress(month, housePaybill) {
+  const report = await store.buildEnhancedMonthlyReport(month, housePaybill);
+  const payments = await loadMonthPayments(month, housePaybill);
+  const { units: states, propertyClosures } = await loadMonthStates(month);
+  const rows = buildUnitRows(report.units, payments, states);
+  return {
+    month,
+    house_paybill: housePaybill,
+    property_name: rows[0] ? (report.units.find((u) => u.house_paybill_number === housePaybill) || {}).property_name || '' : '',
+    units: rows,
+    progress: summariseRows(rows),
+    closure: propertyClosures[String(housePaybill)] || null,
+  };
+}
+
+/**
+ * Final monthly reconciliation overview: every property of the month. One
+ * all-properties report build (grouped per property) keeps this fast enough to
+ * refresh after every unit.
+ */
+async function monthlyOverview(month) {
+  const [report, payments, states] = await Promise.all([
+    store.buildEnhancedMonthlyReport(month, null),
+    loadMonthPayments(month, null),
+    loadMonthStates(month),
+  ]);
+  const houseNames = new Map((await query(
+    `SELECT paybill_number, house_name FROM houses WHERE paybill_number IS NOT NULL`)).rows
+    .map((h) => [String(h.paybill_number), h.house_name]));
+  const rows = buildUnitRows(report.units, payments, states.units);
+  const byPaybill = new Map();
+  for (const row of rows) {
+    const key = String(row.house_paybill_number || '');
+    if (!byPaybill.has(key)) byPaybill.set(key, []);
+    byPaybill.get(key).push(row);
+  }
+  const properties = [...byPaybill.entries()]
+    .map(([paybill, propRows]) => {
+      const closure = states.propertyClosures[paybill] || null;
+      return {
+        house_paybill: paybill,
+        property_name: paybill
+          ? (houseNames.get(paybill) || propRows[0]?.tenant_name || paybill)
+          : '(unassigned units)',
+        progress: summariseRows(propRows),
+        closure,
+        closed: !!closure,
+        closed_mode: closure ? (closure.details?.mode || null) : null,
+      };
+    })
+    .sort((a, b) => String(a.property_name).localeCompare(String(b.property_name)));
+  const total = (k) => properties.reduce((s, p) => s + Number(p.progress[k] || 0), 0);
+  return {
+    month,
+    properties,
+    totals: {
+      properties: properties.length,
+      registered_units: total('total'),
+      corrected_saved: total('corrected_saved'),
+      confirmed_no_changes: total('confirmed_no_changes'),
+      needs_verification: total('needs_verification'),
+      pending: total('pending'),
+      properties_closed: properties.filter((p) => p.closed).length,
+      properties_open: properties.filter((p) => !p.closed).length,
+    },
+    approved: states.monthApprovals[0] || null,
+    ready_to_approve: properties.length > 0 && properties.every((p) => p.closed),
+  };
+}
+
+/**
+ * Months available for historical reconciliation: only closed/finalized ones.
+ * A month is finalized once the rollover closed its monthly_reports rows; the
+ * date backstop covers months closed before that table was used.
+ */
+async function finalizedMonths() {
+  const current = new Date().toISOString().slice(0, 7);
+  const closed = (await query(
+    `SELECT DISTINCT month FROM monthly_reports WHERE status = 'Closed' ORDER BY month DESC LIMIT 36`)).rows
+    .map((r) => r.month);
+  const set = new Set(closed.filter((m) => m && m < current));
+  // Backstop: every earlier month of the last 24 months counts as finalized.
+  const now = new Date();
+  for (let i = 1; i <= 24; i++) {
+    const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+    set.add(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`);
+  }
+  return [...set].filter((m) => m < current).sort().reverse();
+}
+
 module.exports = {
   CATEGORIES,
   CATEGORY_KEYS,
@@ -732,5 +1001,12 @@ module.exports = {
   loadWaterInvoices,
   loadPenalties,
   loadReconciliationState,
+  loadMonthStates,
+  loadMonthPayments,
+  unitFlags,
+  propertyProgress,
+  monthlyOverview,
+  finalizedMonths,
+  STATE_ACTIONS,
   fingerprintOf,
 };

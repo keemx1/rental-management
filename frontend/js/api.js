@@ -456,9 +456,24 @@ export const api = {
     return request(`/reconciliation/tenants/${encodeURIComponent(code)}/correct`, { method: 'POST', body: JSON.stringify(body) });
   },
   // Advanced reconciliation desk (property + month + per-receipt allocation)
+  reconMonths() {
+    return request('/reconciliation/months');
+  },
   reconUnits(month, housePaybill) {
     const qs = `?month=${encodeURIComponent(month)}${housePaybill ? `&house_paybill=${encodeURIComponent(housePaybill)}` : ''}`;
     return request(`/reconciliation/units${qs}`);
+  },
+  reconConfirm(code, body) {
+    return request(`/reconciliation/units/${encodeURIComponent(code)}/confirm`, { method: 'POST', body: JSON.stringify(body) });
+  },
+  reconCloseProperty(paybill, body) {
+    return request(`/reconciliation/properties/${encodeURIComponent(paybill)}/close`, { method: 'POST', body: JSON.stringify(body) });
+  },
+  reconMonthly(month) {
+    return request(`/reconciliation/monthly?month=${encodeURIComponent(month)}`);
+  },
+  reconMonthlyApprove(body) {
+    return request('/reconciliation/monthly/approve', { method: 'POST', body: JSON.stringify(body) });
   },
   reconCase(code, month) {
     return request(`/reconciliation/units/${encodeURIComponent(code)}/case?month=${encodeURIComponent(month)}`);

@@ -5829,25 +5829,46 @@ const rdPatchFromForm = () => ({
 });
 
 // ── A. advanced workflow ─────────────────────────────────────────────────────
-function rdMonthOptions() {
-  const out = [];
-  const now = new Date();
-  for (let i = 0; i <= 14; i++) {
-    const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
-    out.push(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`);
-  }
-  return out;
+const RD_SCOPE_KEY = 'gehp-reconciliation-scope';
+let rdUnitsCache = null;   // last loaded property unit list (scope enforcement)
+
+function rdSaveScope() {
+  try {
+    localStorage.setItem(RD_SCOPE_KEY, JSON.stringify(rdScope()));
+  } catch (e) { /* storage unavailable — session only */ }
+}
+function rdStoredScope() {
+  try {
+    const s = JSON.parse(localStorage.getItem(RD_SCOPE_KEY) || '{}');
+    return s && typeof s === 'object' ? s : {};
+  } catch (e) { return {}; }
+}
+function rdUpdateScopeChip() {
+  const chip = document.getElementById('rd-scope-chip');
+  if (!chip) return;
+  const { month, housePaybill } = rdScope();
+  const propSel = document.getElementById('rd-property');
+  const propName = propSel?.selectedOptions?.[0]?.textContent || '';
+  chip.textContent = month && housePaybill
+    ? `SESSION: ${month} · ${propName}`
+    : 'SESSION: select the finalized month and the property';
 }
 
 async function initReconciliationScope() {
   const monthSel = document.getElementById('rd-month');
+  const stored = rdStoredScope();
   if (monthSel && !monthSel.options.length) {
-    for (const m of rdMonthOptions()) {
-      const o = document.createElement('option');
-      o.value = m;
-      o.textContent = m;
-      monthSel.appendChild(o);
-    }
+    try {
+      // Only closed / finalized months are available for historical reconciliation.
+      const { months } = await api.reconMonths();
+      for (const m of (months || [])) {
+        const o = document.createElement('option');
+        o.value = m;
+        o.textContent = `${m} (finalized)`;
+        monthSel.appendChild(o);
+      }
+      if (stored.month && (months || []).includes(stored.month)) monthSel.value = stored.month;
+    } catch (err) { /* selector stays empty */ }
   }
   const propSel = document.getElementById('rd-property');
   if (propSel && propSel.options.length <= 1) {
@@ -5860,7 +5881,17 @@ async function initReconciliationScope() {
           o.textContent = `${h.house_name || ''} (${h.paybill_number})`;
           propSel.appendChild(o);
         });
+      if (stored.housePaybill && Array.from(propSel.options).some((o) => o.value === stored.housePaybill)) {
+        propSel.value = stored.housePaybill;
+      }
     } catch (err) { /* selector stays unpopulated */ }
+  }
+  rdUpdateScopeChip();
+  // Resuming a session restores the property dashboard without re-selecting.
+  if (stored.month && stored.housePaybill && monthSel?.value === stored.month
+      && propSel?.value === stored.housePaybill) {
+    rdLoadUnits().catch(() => {});
+    rdLoadMonthly().catch(() => {});
   }
 }
 
@@ -5872,31 +5903,216 @@ const rdScope = () => ({
 async function rdLoadUnits() {
   const { month, housePaybill } = rdScope();
   if (!month || !housePaybill) { showToast('Select a reporting month and a property first.', 'error'); return; }
+  rdSaveScope();
+  rdUpdateScopeChip();
   try {
     const data = await api.reconUnits(month, housePaybill);
+    rdUnitsCache = data.units || [];
     document.getElementById('rd-units-box')?.classList.remove('hidden');
+    document.getElementById('rd-close-box')?.classList.remove('hidden');
+    document.getElementById('rd-monthly-box')?.classList.remove('hidden');
     document.getElementById('rd-units-scope').textContent =
-      `${data.property_name || ''} · ${month} · ${data.progress.reconciled}/${data.progress.total} reconciled`;
+      `${data.property_name || ''} · ${month} · ${data.progress.reconciled}/${data.progress.total} processed`;
+    const p = data.progress;
     document.getElementById('rd-progress').textContent =
-      `${data.progress.reconciled} of ${data.progress.total} units reconciled for ${month}.`;
+      `${p.reconciled} of ${p.total} units processed for ${month}.`;
+    const grid = document.getElementById('rd-progress-grid');
+    if (grid) {
+      const tiles = [
+        ['Registered units', p.total, 'text-white'],
+        ['Corrected & saved', p.corrected_saved, 'text-emerald-300'],
+        ['Confirmed (no changes)', p.confirmed_no_changes, 'text-cyan-300'],
+        ['Needs verification', p.needs_verification, 'text-amber-300'],
+        ['Pending', p.pending, 'text-slate-300'],
+      ];
+      grid.innerHTML = tiles.map(([k, v, cls]) =>
+        `<div class="p-2 rounded border border-slate-700 text-center">
+           <div class="text-[10px] text-slate-400 uppercase">${escapeHtml(k)}</div>
+           <div class="text-lg font-bold font-mono ${cls}">${v}</div>
+         </div>`).join('')
+        + (data.closure ? `<div class="col-span-2 md:col-span-5 text-center text-[11px] font-mono ${data.closure.details?.mode === 'complete' ? 'text-emerald-300' : 'text-amber-300'}">
+            Property ${escapeHtml(String(data.closure.details?.mode === 'complete' ? 'CLOSED' : 'CLOSED WITH EXCEPTIONS'))}
+            by ${escapeHtml(data.closure.actor || '')} · ${escapeHtml(String(data.closure.created_at || '').slice(0, 16))}
+          </div>` : '');
+    }
     const body = document.getElementById('rd-units-tbody');
-    body.innerHTML = (data.units || []).length ? data.units.map((u) => {
-      const saved = u.reconciliation?.state !== 'NOT RECONCILED';
+    body.innerHTML = rdUnitsCache.length ? rdUnitsCache.map((u) => {
+      const saved = u.state === 'RECONCILED – SAVED';
+      const confirmed = u.state === 'CONFIRMED – NO CHANGES';
+      const flagged = u.state.includes('FLAGGED');
+      const stateHtml = saved
+        ? `<span class="text-emerald-300">RECONCILED – SAVED</span><div class="text-[10px] text-slate-500">${escapeHtml(String(u.saved_at || '').slice(0, 16))} · ${escapeHtml(u.saved_by || '')}</div>`
+        : confirmed
+          ? `<span class="text-cyan-300">CONFIRMED – NO CHANGES</span><div class="text-[10px] text-slate-500">${escapeHtml(String(u.saved_at || '').slice(0, 16))} · ${escapeHtml(u.saved_by || '')}</div>`
+          : flagged
+            ? '<span class="text-amber-300">FLAGGED – NEEDS VERIFICATION</span>'
+            : '<span class="text-slate-400">PENDING</span>';
+      const flagsHtml = (u.flags || []).length
+        ? (u.flags.map((f) => `<div class="${f.blocking ? 'text-amber-300' : 'text-slate-500'}" title="${escapeHtml(f.message)}">${f.blocking ? '⚠' : 'ℹ'} ${escapeHtml(f.code)}</div>`).join(''))
+        : '<span class="text-slate-600">—</span>';
       return `<tr>
         <td class="font-mono">${escapeHtml(u.unit_number || u.tenant_code)}</td>
         <td>${escapeHtml(u.tenant_name || '')}</td>
         <td class="text-right">${rdKsh(u.total_received)}</td>
         <td class="text-right ${u.outstanding > 0 ? 'text-amber-300' : ''}">${rdKsh(u.outstanding)}</td>
         <td class="text-right ${u.overpayment > 0 ? 'text-cyan-300' : ''}">${rdKsh(u.overpayment)}</td>
-        <td>${escapeHtml(u.status || '')}</td>
-        <td>${saved
-          ? `<span class="text-emerald-300">RECONCILED – SAVED</span><div class="text-[10px] text-slate-500">${escapeHtml(String(u.reconciliation.saved_at || '').slice(0, 16))} · ${escapeHtml(u.reconciliation.actor || '')}</div>`
-          : '<span class="text-slate-400">NOT RECONCILED</span>'}</td>
-        <td><button type="button" class="qc-btn text-[10px]" data-rd-unit="${escapeHtml(u.tenant_code)}">Open case</button></td>
+        <td>${escapeHtml(u.report_status || '')}</td>
+        <td>${stateHtml}</td>
+        <td class="text-[10px]">${flagsHtml}</td>
+        <td class="whitespace-nowrap">
+          <button type="button" class="qc-btn text-[10px]" data-rd-unit="${escapeHtml(u.tenant_code)}">Open case</button>
+          ${(!saved && !confirmed) ? `<button type="button" class="qc-btn text-[10px]" data-rd-confirm="${escapeHtml(u.tenant_code)}">Confirm correct</button>` : ''}
+        </td>
       </tr>`;
-    }).join('') : '<tr><td colspan="8" class="text-slate-400">No occupied units for this property and month.</td></tr>';
+    }).join('') : '<tr><td colspan="9" class="text-slate-400">No registered units for this property and month.</td></tr>';
     body.querySelectorAll('[data-rd-unit]').forEach((b) => b.addEventListener('click', () => rdOpenCase(b.dataset.rdUnit)));
+    body.querySelectorAll('[data-rd-confirm]').forEach((b) => b.addEventListener('click', async () => {
+      await rdOpenCase(b.dataset.rdConfirm);
+      document.getElementById('rd-confirm-note')?.focus();
+    }));
+
+    // Close-property panel: summary + the exact outstanding units to acknowledge.
+    const closeSummary = document.getElementById('rd-close-summary');
+    if (closeSummary) {
+      closeSummary.innerHTML = `Registered <b>${p.total}</b> · corrected & saved <b class="text-emerald-300">${p.corrected_saved}</b> `
+        + `· confirmed <b class="text-cyan-300">${p.confirmed_no_changes}</b> `
+        + `· needs verification <b class="text-amber-300">${p.needs_verification}</b> · pending <b>${p.pending}</b>`;
+    }
+    const unresolved = (p.unchecked || []);
+    const closeUnresolved = document.getElementById('rd-close-unresolved');
+    if (closeUnresolved) {
+      closeUnresolved.innerHTML = unresolved.length
+        ? `<div class="text-amber-300 mb-1">Outstanding units (${unresolved.length}):</div>`
+          + unresolved.map((u) => `<label class="flex items-center gap-2 text-slate-300">
+              <input type="checkbox" data-rd-ack="${escapeHtml(u)}" value="${escapeHtml(u)}" />
+              <span>${escapeHtml(u)}</span></label>`).join('')
+        : '<div class="text-emerald-300">Every registered unit is processed — the property can be closed as complete.</div>';
+    }
+    const closeBtn = document.getElementById('rd-close-btn');
+    if (closeBtn) closeBtn.disabled = !!data.closure;
+    const closeHint = document.getElementById('rd-close-hint');
+    if (closeHint) {
+      closeHint.textContent = data.closure
+        ? `Already closed ${String(data.closure.created_at || '').slice(0, 16)} by ${data.closure.actor || ''} (${data.closure.details?.mode || ''}).`
+        : 'Complete closure requires every unit processed.';
+    }
+    await rdLoadMonthly();
   } catch (err) { showToast(err.message || 'Failed to load units', 'error'); }
+}
+
+async function rdLoadMonthly() {
+  const { month } = rdScope();
+  if (!month) return;
+  try {
+    const data = await api.reconMonthly(month);
+    document.getElementById('rd-monthly-box')?.classList.remove('hidden');
+    document.getElementById('rd-monthly-scope').textContent = `· ${month}`;
+    const body = document.getElementById('rd-monthly-tbody');
+    body.innerHTML = (data.properties || []).length ? data.properties.map((p) => `<tr>
+      <td>${escapeHtml(p.property_name || p.house_paybill)}<div class="text-[10px] text-slate-500 font-mono">${escapeHtml(p.house_paybill)}</div></td>
+      <td class="text-right">${p.progress.total}</td>
+      <td class="text-right text-emerald-300">${p.progress.corrected_saved}</td>
+      <td class="text-right text-cyan-300">${p.progress.confirmed_no_changes}</td>
+      <td class="text-right text-amber-300">${p.progress.needs_verification}</td>
+      <td class="text-right">${p.progress.pending}</td>
+      <td>${p.closed
+        ? `<span class="${p.closed_mode === 'complete' ? 'text-emerald-300' : 'text-amber-300'}">${p.closed_mode === 'complete' ? 'CLOSED' : 'CLOSED WITH EXCEPTIONS'}</span>`
+        : '<span class="text-slate-400">OPEN</span>'}</td>
+    </tr>`).join('') : '<tr><td colspan="7" class="text-slate-400">No properties with registered units for this month.</td></tr>';
+    const t = data.totals || {};
+    document.getElementById('rd-monthly-tfoot').innerHTML = `<tr>
+      <td class="text-right font-bold">TOTAL</td>
+      <td class="text-right font-bold">${t.registered_units ?? 0}</td>
+      <td class="text-right font-bold text-emerald-300">${t.corrected_saved ?? 0}</td>
+      <td class="text-right font-bold text-cyan-300">${t.confirmed_no_changes ?? 0}</td>
+      <td class="text-right font-bold text-amber-300">${t.needs_verification ?? 0}</td>
+      <td class="text-right font-bold">${t.pending ?? 0}</td>
+      <td class="text-[10px]">${data.approved
+        ? `<span class="text-emerald-300">MONTH APPROVED</span> ${escapeHtml(String(data.approved.created_at || '').slice(0, 16))}`
+        : data.ready_to_approve ? 'ready for final approval' : `${t.properties_open ?? 0} property(ies) open`}</td>
+    </tr>`;
+    const btn = document.getElementById('rd-monthly-approve-btn');
+    if (btn) {
+      btn.disabled = !!data.approved || !data.ready_to_approve;
+      document.getElementById('rd-monthly-hint').textContent = data.approved
+        ? `Approved ${String(data.approved.created_at || '').slice(0, 16)} by ${data.approved.actor || ''}.`
+        : data.ready_to_approve
+          ? 'All properties closed — management final approval regenerates the monthly reports.'
+          : 'Close every property reconciliation before final monthly approval.';
+    }
+  } catch (err) { /* the monthly panel stays hidden */ }
+}
+
+async function rdUnitJump() {
+  const code = (document.getElementById('rd-unit-jump')?.value || '').trim().toUpperCase();
+  if (!code) { showToast('Enter a unit number, e.g. BH23.', 'error'); return; }
+  const { month, housePaybill } = rdScope();
+  if (!month || !housePaybill) { showToast('Select the reporting month and the property first.', 'error'); return; }
+  if (!rdUnitsCache) await rdLoadUnits();
+  const hit = (rdUnitsCache || []).find((u) =>
+    String(u.unit_number || u.tenant_code).toUpperCase() === code
+    || String(u.tenant_code).toUpperCase() === code);
+  if (!hit) {
+    showToast(`Unit ${code} is not registered under the selected property for ${month}. Nothing was opened.`, 'error');
+    return;
+  }
+  await rdOpenCase(hit.tenant_code);
+}
+
+async function rdConfirmUnit() {
+  if (!rdTenantCode) return;
+  const { month } = rdScope();
+  const note = (document.getElementById('rd-confirm-note')?.value || '').trim();
+  if (note.length < 5) { showToast('Record a confirmation note first.', 'error'); return; }
+  if (!confirm(`CONFIRM RECORDS CORRECT — ${rdTenantCode} (${month})\n\nThis attests that the existing historical records are correct and requires NO changes.\n\nNo payment, receipt, allocation or financial record will be created or changed.`)) return;
+  try {
+    const r = await api.reconConfirm(rdTenantCode, { month, note, confirmed: true });
+    showToast(r.already_confirmed
+      ? 'Already confirmed earlier — no duplicate entry created.'
+      : `${rdTenantCode} confirmed correct for ${month}.`, 'success');
+    document.getElementById('rd-work')?.classList.add('hidden');
+    await rdLoadUnits();
+  } catch (err) { showToast(err.message || 'Confirmation failed', 'error'); }
+}
+
+async function rdCloseProperty() {
+  const { month, housePaybill } = rdScope();
+  if (!month || !housePaybill) { showToast('Select the reporting month and the property first.', 'error'); return; }
+  const mode = document.getElementById('rd-close-mode')?.value || 'complete';
+  const reason = (document.getElementById('rd-close-reason')?.value || '').trim();
+  const acknowledged = Array.from(document.querySelectorAll('#rd-close-unresolved input[data-rd-ack]:checked'))
+    .map((b) => b.value);
+  if (mode === 'exceptional' && reason.length < 20) {
+    showToast('An exceptional closure needs a reason of at least 20 characters.', 'error');
+    return;
+  }
+  const msg = mode === 'complete'
+    ? `Close the property reconciliation for ${month}?\n\nEvery registered unit has been processed. This records FULL completion.`
+    : `Close the property reconciliation for ${month} WITH EXCEPTIONS?\n\nOutstanding units stay recorded as unresolved and this closure is NOT shown as full completion.`;
+  if (!confirm(msg)) return;
+  try {
+    const r = await api.reconCloseProperty(housePaybill, {
+      month, mode, acknowledged_units: acknowledged, reason, note: '',
+    });
+    showToast(`${r.state} — ${r.message}`, 'success');
+    await rdLoadUnits();
+  } catch (err) {
+    showToast(err.message || 'Close property reconciliation failed', 'error');
+  }
+}
+
+async function rdMonthlyApprove() {
+  const { month } = rdScope();
+  const note = (document.getElementById('rd-monthly-note')?.value || '').trim();
+  if (note.length < 10) { showToast('Record the monthly approval note first.', 'error'); return; }
+  if (!confirm(`FINAL MONTHLY APPROVAL — ${month}\n\nThis records management's final approval of the month's reconciliation and regenerates the monthly report documents from the approved corrected records.`)) return;
+  try {
+    const r = await api.reconMonthlyApprove({ month, note, confirmed: true });
+    showToast(r.already_approved
+      ? 'This month was already approved — no duplicate entry created.'
+      : `${r.state}. Reports: ${Object.values(r.reports || {}).join(' · ')}`, 'success');
+    await rdLoadMonthly();
+  } catch (err) { showToast(err.message || 'Final monthly approval failed', 'error'); }
 }
 
 function rdSetVal(id, v) {
@@ -6140,6 +6356,17 @@ async function rdOpenCase(code) {
     ] });
     rdRenderFlags({ flags: [] });
     document.getElementById('rd-hint').textContent = 'Nothing is written until Final Approval & Save.';
+    const state = caseData.reconciliation?.state || 'NOT RECONCILED';
+    const confirmBtn = document.getElementById('rd-confirm-btn');
+    if (confirmBtn) confirmBtn.disabled = state === 'RECONCILED – SAVED';
+    const confirmHint = document.getElementById('rd-confirm-hint');
+    if (confirmHint) {
+      confirmHint.textContent = state === 'RECONCILED – SAVED'
+        ? 'This unit already has a saved correction — it is RECONCILED – SAVED and cannot also be confirmed as "no changes required".'
+        : state === 'CONFIRMED – NO CHANGES'
+          ? `Already confirmed ${String(caseData.reconciliation?.record?.created_at || '').slice(0, 16)} by ${caseData.reconciliation?.record?.actor || ''} — no duplicate confirmation entry will be created.`
+          : 'Confirmation records no financial change and is tracked separately from corrected units.';
+    }
 
     // Legacy panel follows the same tenant for the signed-counter path.
     const prev = await api.reconciliationPreview(code);
@@ -6236,8 +6463,9 @@ async function rdFinalSave() {
     });
     showToast(r.already_saved
       ? 'Already saved earlier — no changes applied twice.'
-      : `Saved. ${rdTenantCode} is RECONCILED – SAVED for ${rdScope().month}.`, 'success');
-    await rdOpenCase(rdTenantCode);
+      : `Saved. ${rdTenantCode} is RECONCILED – SAVED for ${rdScope().month}. Returning to the property dashboard.`, 'success');
+    // Section 9/12: back to the same property's dashboard, scope retained.
+    document.getElementById('rd-work')?.classList.add('hidden');
     await rdLoadUnits();
   } catch (err) {
     showToast(err.message || 'Final Approval & Save failed', 'error');
@@ -6261,6 +6489,17 @@ async function loadReconciliationDesk() {
     document.getElementById('rd-preview-btn')?.addEventListener('click', rdRunPreview);
     document.getElementById('rd-approve-btn')?.addEventListener('click', rdManagementApproval);
     document.getElementById('rd-save-btn')?.addEventListener('click', rdFinalSave);
+    document.getElementById('rd-confirm-btn')?.addEventListener('click', rdConfirmUnit);
+    document.getElementById('rd-close-btn')?.addEventListener('click', rdCloseProperty);
+    document.getElementById('rd-monthly-approve-btn')?.addEventListener('click', rdMonthlyApprove);
+    document.getElementById('rd-unit-go')?.addEventListener('click', rdUnitJump);
+    const jump = document.getElementById('rd-unit-jump');
+    if (jump) jump.addEventListener('keydown', (e) => { if (e.key === 'Enter') rdUnitJump(); });
+    document.getElementById('rd-search-btn')?.addEventListener('click', () => {
+      const box = document.getElementById('rd-search');
+      if (box) box.classList.toggle('hidden');
+      if (box && !box.classList.contains('hidden')) box.focus();
+    });
     ['rd-ch-rent', 'rd-ch-secdep', 'rd-ch-watdep', 'rd-ch-garbage', 'rd-ch-agreement',
       'rd-ch-flatwater', 'rd-ch-flatwater-paid', 'rd-of-arrears', 'rd-of-advance',
       'rd-of-credit', 'rd-of-advbal'].forEach((id) => {
@@ -6268,10 +6507,18 @@ async function loadReconciliationDesk() {
     });
     document.getElementById('rd-explanation')?.addEventListener('input', rdResetApproval);
     document.getElementById('rd-month')?.addEventListener('change', () => {
+      rdSaveScope();
+      rdUpdateScopeChip();
+      rdUnitsCache = null;
       document.getElementById('rd-units-box')?.classList.add('hidden');
+      document.getElementById('rd-work')?.classList.add('hidden');
     });
     document.getElementById('rd-property')?.addEventListener('change', () => {
+      rdSaveScope();
+      rdUpdateScopeChip();
+      rdUnitsCache = null;
       document.getElementById('rd-units-box')?.classList.add('hidden');
+      document.getElementById('rd-work')?.classList.add('hidden');
     });
   }
 }

@@ -175,7 +175,10 @@ const EXPLANATION = 'BH23 November 2026 reconciled against the three original pa
     const dash = await call('GET', `/units?month=${MONTH}&house_paybill=${HOUSE}`);
     check(dash.status === 200 && dash.json.units.length === 1, '1. property dashboard lists the unit', dash.json);
     const dashRow = dash.json?.units?.[0] || {};
-    check(dashRow.reconciliation?.state === 'NOT RECONCILED', '1b. unit starts NOT RECONCILED', dashRow.reconciliation);
+    check(['PENDING', 'FLAGGED – NEEDS VERIFICATION'].includes(dashRow.reconciliation?.state),
+      '1b. unit starts unprocessed (PENDING)', dashRow.reconciliation);
+    check((dashRow.flags || []).some((f) => f.code === 'unresolved_overpayment'),
+      '1b2. the unexplained KES 2,200 overpayment is flagged before correction', dashRow.flags);
     check(near(dashRow.total_received, 33200), '1c. dashboard total received = 33,200', dashRow.total_received);
     check(near(dashRow.overpayment, 2200) && near(dashRow.outstanding, 0), '1d. original position: overpayment 2,200 / outstanding 0', dashRow);
 
@@ -193,7 +196,7 @@ const EXPLANATION = 'BH23 November 2026 reconciled against the three original pa
     check(refs === 'ZZREF1,ZZREF2,ZZREF3', '2f. M-Pesa references preserved', refs);
     check(c.charges.water_from_invoice === true && near(c.charges.water_consume_due, 800),
       '2g. KES 800 water invoice is the water charge source', c.charges);
-    check(c.reconciliation.state === 'NOT RECONCILED', '2h. case starts NOT RECONCILED', c.reconciliation.state);
+    check(c.reconciliation.state === 'PENDING', '2h. case starts PENDING', c.reconciliation.state);
 
     // ── 3. preview is arithmetic only ──────────────────────────────────────
     const beforePayments = (await query(`SELECT id, receipt_number, amount, payment_date::text AS d, mpesa_reference, allocation_breakdown FROM payments WHERE tenant_code = $1 ORDER BY id`, [CODE])).rows;
@@ -250,10 +253,11 @@ const EXPLANATION = 'BH23 November 2026 reconciled against the three original pa
       month: MONTH, ...proposal, reason: 'reconcile BH23 november receipts', explanation: 'too short',
       checklist: CHECKLIST, confirmed: true,
     })).status === 400, '4d. missing management explanation is rejected');
-    check((await call('POST', `/units/${CODE}/save`, {
+    const noTick = await call('POST', `/units/${CODE}/save`, {
       month: MONTH, ...proposal, reason: 'reconcile BH23 november receipts', explanation: EXPLANATION,
       checklist: { preview_reviewed: true }, confirmed: true,
-    })).status === 422, '4e. unticked verification checklist blocks the save');
+    });
+    check(noTick.status === 422, '4e. unticked verification checklist blocks the save', noTick);
 
     // ── 5. Final Approval & Save ───────────────────────────────────────────
     const saveRes = await call('POST', `/units/${CODE}/save`, {

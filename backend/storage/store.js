@@ -3172,6 +3172,7 @@ async function allocateAdvanceRent(tenantCode, excessAmount, selectedMonths = nu
 async function applyReconciliationSave({
   tenantCode, actor, month, reason, verificationNote, explanation, checklist,
   allocations, counters, counterBefore, snapshotFixes, fingerprint, flags,
+  property = null,
 }) {
   const client = await pool.connect();
   const paymentChanges = [];
@@ -3225,6 +3226,9 @@ async function applyReconciliationSave({
       [actor ?? null, tenantCode, JSON.stringify({
         tenant_code: tenantCode, month, fingerprint, reason, verification_note: verificationNote || null,
         explanation: explanation || null, checklist: checklist || null, flags: flags || [],
+        property_name: property?.property_name || null,
+        house_paybill_number: property?.house_paybill_number || null,
+        unit_number: property?.unit_number || null,
         allocations: paymentChanges, counters: counters || {}, counter_before: counterBefore || {},
         snapshot_fixes: snapshotFixes || null, saved_at: savedAt,
       })]
@@ -3239,6 +3243,9 @@ async function applyReconciliationSave({
           date: savedAt.slice(0, 10),
           reason, verification_note: verificationNote || null,
           flags: [], period: month,
+          property_name: property?.property_name || null,
+          house_paybill_number: property?.house_paybill_number || null,
+          unit_number: property?.unit_number || null,
           previous_value: counterBefore || {}, corrected_value: counters,
           explanation: explanation || null,
           source: 'reconciliation_desk_allocation',
