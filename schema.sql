@@ -1868,3 +1868,16 @@ BEGIN
     ALTER TABLE tenant_relocations ADD COLUMN previous_move_in_date DATE NULL;
   END IF;
 END $$;
+
+-- Refundable water deposit (distinct from the refundable security deposit).
+-- Holds are tracked separately per tenant; the Enhanced Monthly Report shows
+-- the COMBINED refundable deposits figure while records keep the split.
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='tenants' AND column_name='water_deposit_amount') THEN
+    ALTER TABLE tenants ADD COLUMN water_deposit_amount DECIMAL(10,2) NOT NULL DEFAULT 0;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='tenants' AND column_name='water_deposit_paid') THEN
+    ALTER TABLE tenants ADD COLUMN water_deposit_paid DECIMAL(10,2) NOT NULL DEFAULT 0;
+  END IF;
+END $$;

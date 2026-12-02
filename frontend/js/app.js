@@ -5801,10 +5801,21 @@ async function loadUnitIntegrity() {
 }
 
 // ── MANAGEMENT-ONLY RECONCILIATION DESK ──────────────────────────────────────
-// Signed counters only. Every write is previewed and audited server-side;
-// tenants have no path to edit balances.
+// Two management-only correction paths, both previewed and audited:
+//   A. Advanced workflow — reporting month + property + per-receipt allocation.
+//      Case file → allocation editor → preview → management approval →
+//      Final Approval & Save (audited, idempotent). Corrections become the
+//      authoritative figures of the Enhanced Monthly Report.
+//   B. Existing signed-counter correction (unchanged, below).
+// Tenants have no write path here.
 let rdTenantCode = null;
-let rdPreview = null;
+let rdPreview = null;        // legacy signed-counter preview
+let rdCase = null;           // advanced case file
+let rdPreviewData = null;    // advanced preview
+let rdApproved = false;      // management approval step completed
+
+const rdNum = (id) => Number(document.getElementById(id)?.value || 0);
+const rdKsh = (n) => Number(n || 0).toLocaleString('en-KE', { maximumFractionDigits: 2 });
 
 const rdPatchFromForm = () => ({
   arrears: Number(document.getElementById('rd-arrears')?.value || 0),
@@ -5817,16 +5828,451 @@ const rdPatchFromForm = () => ({
   status: document.getElementById('rd-status')?.value || 'Active',
 });
 
+// ── A. advanced workflow ─────────────────────────────────────────────────────
+function rdMonthOptions() {
+  const out = [];
+  const now = new Date();
+  for (let i = 0; i <= 14; i++) {
+    const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+    out.push(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`);
+  }
+  return out;
+}
+
+async function initReconciliationScope() {
+  const monthSel = document.getElementById('rd-month');
+  if (monthSel && !monthSel.options.length) {
+    for (const m of rdMonthOptions()) {
+      const o = document.createElement('option');
+      o.value = m;
+      o.textContent = m;
+      monthSel.appendChild(o);
+    }
+  }
+  const propSel = document.getElementById('rd-property');
+  if (propSel && propSel.options.length <= 1) {
+    try {
+      const { houses } = await api.houses();
+      (houses || []).sort((a, b) => String(a.house_name || '').localeCompare(String(b.house_name || '')))
+        .forEach((h) => {
+          const o = document.createElement('option');
+          o.value = String(h.paybill_number);
+          o.textContent = `${h.house_name || ''} (${h.paybill_number})`;
+          propSel.appendChild(o);
+        });
+    } catch (err) { /* selector stays unpopulated */ }
+  }
+}
+
+const rdScope = () => ({
+  month: document.getElementById('rd-month')?.value || '',
+  housePaybill: document.getElementById('rd-property')?.value || '',
+});
+
+async function rdLoadUnits() {
+  const { month, housePaybill } = rdScope();
+  if (!month || !housePaybill) { showToast('Select a reporting month and a property first.', 'error'); return; }
+  try {
+    const data = await api.reconUnits(month, housePaybill);
+    document.getElementById('rd-units-box')?.classList.remove('hidden');
+    document.getElementById('rd-units-scope').textContent =
+      `${data.property_name || ''} · ${month} · ${data.progress.reconciled}/${data.progress.total} reconciled`;
+    document.getElementById('rd-progress').textContent =
+      `${data.progress.reconciled} of ${data.progress.total} units reconciled for ${month}.`;
+    const body = document.getElementById('rd-units-tbody');
+    body.innerHTML = (data.units || []).length ? data.units.map((u) => {
+      const saved = u.reconciliation?.state !== 'NOT RECONCILED';
+      return `<tr>
+        <td class="font-mono">${escapeHtml(u.unit_number || u.tenant_code)}</td>
+        <td>${escapeHtml(u.tenant_name || '')}</td>
+        <td class="text-right">${rdKsh(u.total_received)}</td>
+        <td class="text-right ${u.outstanding > 0 ? 'text-amber-300' : ''}">${rdKsh(u.outstanding)}</td>
+        <td class="text-right ${u.overpayment > 0 ? 'text-cyan-300' : ''}">${rdKsh(u.overpayment)}</td>
+        <td>${escapeHtml(u.status || '')}</td>
+        <td>${saved
+          ? `<span class="text-emerald-300">RECONCILED – SAVED</span><div class="text-[10px] text-slate-500">${escapeHtml(String(u.reconciliation.saved_at || '').slice(0, 16))} · ${escapeHtml(u.reconciliation.actor || '')}</div>`
+          : '<span class="text-slate-400">NOT RECONCILED</span>'}</td>
+        <td><button type="button" class="qc-btn text-[10px]" data-rd-unit="${escapeHtml(u.tenant_code)}">Open case</button></td>
+      </tr>`;
+    }).join('') : '<tr><td colspan="8" class="text-slate-400">No occupied units for this property and month.</td></tr>';
+    body.querySelectorAll('[data-rd-unit]').forEach((b) => b.addEventListener('click', () => rdOpenCase(b.dataset.rdUnit)));
+  } catch (err) { showToast(err.message || 'Failed to load units', 'error'); }
+}
+
+function rdSetVal(id, v) {
+  const el = document.getElementById(id);
+  if (el) el.value = v ?? '';
+}
+
+function rdRenderOriginal(caseData) {
+  const o = caseData.original || {};
+  const tiles = [
+    ['Outstanding balance', rdKsh(Math.max(0, Number(o.balance || 0)))],
+    ['Overpayment', rdKsh(Math.max(0, -Number(o.balance || 0)))],
+    ['Status', String(o.status || '—')],
+    ['Monthly rent', rdKsh(o.monthly_rent)],
+    ['Rent due', rdKsh(o.rent_due)],
+    ['Rent paid (report)', rdKsh(o.rent_paid)],
+    ['Cash qualifying', rdKsh(o.rent_paid_cash)],
+    ['Garbage charged', rdKsh(o.garbage)],
+    ['Garbage collected', rdKsh(o.garbage_collected)],
+    ['Water charged', rdKsh(o.water)],
+    ['Water collected', rdKsh(o.water_collected)],
+    ['Security deposit', rdKsh(o.deposit_security)],
+    ['Water deposit', rdKsh(o.deposit_water)],
+    ['Refundable deposits (combined)', rdKsh(o.deposit)],
+    ['Total received', rdKsh(o.total_received)],
+    ['Balance B/F', rdKsh(o.balance_bf)],
+  ];
+  document.getElementById('rd-original').innerHTML = tiles.map(([k, v]) =>
+    `<div class="p-2 rounded border border-slate-700"><span class="text-slate-400 text-[10px] uppercase">${escapeHtml(k)}</span><br><b class="font-mono">${escapeHtml(String(v))}</b></div>`).join('');
+}
+
+function rdRenderAllocEditor(caseData) {
+  const tbody = document.getElementById('rd-alloc-tbody');
+  const cats = caseData.categories || [];
+  tbody.innerHTML = (caseData.receipts || []).map((r) => `<tr data-rd-row="${r.payment_id}">
+    <td class="font-mono">${escapeHtml(r.receipt_number || String(r.payment_id))}</td>
+    <td class="font-mono">${escapeHtml(r.payment_date || '')}</td>
+    <td class="font-mono">${escapeHtml(r.transaction_ref || '—')}</td>
+    <td class="text-right font-mono">${rdKsh(r.amount)}</td>
+    ${cats.map((c) => `<td><input type="number" min="0" step="0.01" class="cyber-input !py-1 w-24 text-right"
+        id="rd-alloc-${r.payment_id}-${c.key}" value="${Number(r.allocations?.[c.key] || 0)}"
+        data-rd-cat="${c.key}" data-rd-pay="${r.payment_id}" /></td>`).join('')}
+    <td class="text-right font-mono" id="rd-unalloc-${r.payment_id}">0</td>
+  </tr>`).join('');
+  const tfoot = document.getElementById('rd-alloc-tfoot');
+  tfoot.innerHTML = `<tr>
+    <td colspan="3" class="text-right font-bold">TOTALS</td>
+    <td class="text-right font-mono font-bold">${rdKsh(caseData.consolidated?.total_received)}</td>
+    ${cats.map((c) => `<td class="text-right font-mono font-bold" id="rd-total-${c.key}">0</td>`).join('')}
+    <td class="text-right font-mono font-bold" id="rd-total-unalloc">0</td>
+  </tr>`;
+  tbody.querySelectorAll('input[data-rd-cat]').forEach((inp) => {
+    inp.addEventListener('input', () => { rdRecalcAlloc(); rdResetApproval(); });
+  });
+  rdRecalcAlloc();
+}
+
+function rdAllocFromForm() {
+  return (rdCase?.receipts || []).map((r) => {
+    const entry = { payment_id: r.payment_id };
+    for (const c of (rdCase.categories || [])) {
+      entry[c.key] = Number(document.getElementById(`rd-alloc-${r.payment_id}-${c.key}`)?.value || 0);
+    }
+    return entry;
+  });
+}
+
+function rdChargesFromForm() {
+  return {
+    monthly_rent: rdNum('rd-ch-rent'),
+    security_deposit_due: rdNum('rd-ch-secdep'),
+    water_deposit_due: rdNum('rd-ch-watdep'),
+    garbage_fee_amount: rdNum('rd-ch-garbage'),
+    water_consume_due: rdNum('rd-ch-water'),
+    agreement_fee: rdNum('rd-ch-agreement'),
+    water_charge_amount: rdNum('rd-ch-flatwater'),
+    water_charge_paid: rdNum('rd-ch-flatwater-paid'),
+  };
+}
+
+function rdOpeningFromForm() {
+  return {
+    arrears: rdNum('rd-of-arrears'),
+    opening_advance_rent: rdNum('rd-of-advance'),
+    advance_rent_until: document.getElementById('rd-of-advance-until')?.value || null,
+    credit_balance: rdNum('rd-of-credit'),
+    advance_rent_balance: rdNum('rd-of-advbal'),
+  };
+}
+
+function rdRecalcAlloc() {
+  if (!rdCase) return;
+  const cats = rdCase.categories || [];
+  const totals = Object.fromEntries(cats.map((c) => [c.key, 0]));
+  let unallocated = 0;
+  for (const r of (rdCase.receipts || [])) {
+    let allocated = 0;
+    for (const c of cats) {
+      const v = Number(document.getElementById(`rd-alloc-${r.payment_id}-${c.key}`)?.value || 0);
+      totals[c.key] += v;
+      allocated += v;
+    }
+    const rest = Number(r.amount || 0) - allocated;
+    unallocated += rest;
+    const cell = document.getElementById(`rd-unalloc-${r.payment_id}`);
+    if (cell) {
+      cell.textContent = rdKsh(rest);
+      cell.className = `text-right font-mono ${Math.abs(rest) >= 0.01 ? 'text-rose-400 font-bold' : 'text-emerald-300'}`;
+    }
+  }
+  for (const c of cats) {
+    const cell = document.getElementById(`rd-total-${c.key}`);
+    if (cell) cell.textContent = rdKsh(totals[c.key]);
+  }
+  const uc = document.getElementById('rd-total-unalloc');
+  if (uc) {
+    uc.textContent = rdKsh(unallocated);
+    uc.className = `text-right font-mono font-bold ${Math.abs(unallocated) >= 0.01 ? 'text-rose-400' : 'text-emerald-300'}`;
+  }
+  const cons = document.getElementById('rd-consolidated');
+  if (cons) {
+    const depositTotal = Number(totals.security_deposit || 0) + Number(totals.water_deposit || 0);
+    const chargeTotal = Number(totals.rent || 0) + Number(totals.garbage || 0) + Number(totals.water || 0) + Number(totals.penalty || 0);
+    cons.innerHTML = [
+      ['November rent', totals.rent],
+      ['Refundable security deposit', totals.security_deposit],
+      ['Refundable water deposit', totals.water_deposit],
+      ['Total refundable deposits', depositTotal],
+      ['Garbage', totals.garbage],
+      ['Water consumption', totals.water],
+      ['Penalties', totals.penalty],
+      ['Arrears (B/F)', totals.arrears],
+      ['Agreement fee', totals.agreement],
+      ['Advance / overpayment', totals.advance],
+      ['TOTAL RECEIVED', rdCase.consolidated?.total_received],
+      ['TOTAL ALLOCATED', cats.reduce((s, c) => s + Number(totals[c.key] || 0), 0)],
+    ].map(([k, v]) => `<div class="p-2 rounded border border-slate-700"><span class="text-slate-400 text-[10px] uppercase">${escapeHtml(k)}</span><br><b class="font-mono">KES ${rdKsh(v)}</b></div>`).join('');
+  }
+  const check = document.getElementById('rd-balance-check');
+  if (check) {
+    const received = Number(rdCase.consolidated?.total_received || 0);
+    const allocated = cats.reduce((s, c) => s + Number(totals[c.key] || 0), 0);
+    const ok = Math.abs(received - allocated) < 0.01;
+    check.innerHTML = ok
+      ? `<span class="text-emerald-300">✓ Allocations balance: KES ${rdKsh(allocated)} of KES ${rdKsh(received)} received is fully allocated.</span>`
+      : `<span class="text-rose-400">✗ Difference of KES ${rdKsh(received - allocated)} — every receipt must be fully allocated (put genuine excess under "Advance / overpayment").</span>`;
+  }
+}
+
+function rdRenderComparison(data) {
+  const body = document.getElementById('rd-compare-tbody');
+  if (!body) return;
+  body.innerHTML = (data.comparison || []).map((row) => {
+    const changed = String(row.change) !== '' && Math.abs(Number(row.change || 0)) >= 0.01;
+    const isText = typeof row.original === 'string';
+    return `<tr>
+      <td>${escapeHtml(row.label)}${row.note ? `<div class="text-[10px] text-slate-500">${escapeHtml(row.note)}</div>` : ''}</td>
+      <td class="text-right font-mono">${escapeHtml(isText ? row.original : rdKsh(row.original))}</td>
+      <td class="text-right font-mono ${changed ? 'text-emerald-300 font-bold' : ''}">${escapeHtml(isText ? row.corrected : rdKsh(row.corrected))}</td>
+      <td class="font-mono ${changed ? 'text-amber-300' : 'text-slate-500'}">${isText ? (changed ? 'changed' : '') : (changed ? rdKsh(row.change) : '')}</td>
+    </tr>`;
+  }).join('');
+}
+
+function rdRenderChecklist(data) {
+  const box = document.getElementById('rd-checklist');
+  if (!box) return;
+  box.innerHTML = (data.checklist || []).map((item) => `
+    <label class="flex items-start gap-2 ${item.auto && item.ok === false ? 'text-rose-400' : 'text-slate-300'}">
+      ${item.auto
+        ? `<span>${item.ok === false ? '✗' : '✓'}</span>`
+        : `<input type="checkbox" data-rd-check="${escapeHtml(item.id)}" class="mt-1" />`}
+      <span>${escapeHtml(item.label)}</span>
+    </label>`).join('');
+  box.querySelectorAll('input[data-rd-check]').forEach((cb) => cb.addEventListener('change', rdResetApproval));
+}
+
+function rdRenderFlags(data) {
+  const box = document.getElementById('rd-flags');
+  if (!box) return;
+  const flags = data.flags || [];
+  box.innerHTML = flags.length
+    ? flags.map((f) => `<div class="${f.level === 'error' ? 'text-rose-400' : f.level === 'warn' ? 'text-amber-300' : 'text-slate-400'}">${f.level === 'error' ? '✗' : f.level === 'warn' ? '⚠' : 'ℹ'} ${escapeHtml(f.message)}</div>`).join('')
+    : '<div class="text-emerald-300">No verification flags — figures agree with the receipts.</div>';
+}
+
+function rdResetApproval() {
+  rdApproved = false;
+  const save = document.getElementById('rd-save-btn');
+  const approve = document.getElementById('rd-approve-btn');
+  if (save) save.disabled = true;
+  if (approve) approve.disabled = !rdPreviewData;
+}
+
+async function rdOpenCase(code) {
+  const { month } = rdScope();
+  if (!month) { showToast('Select a reporting month first.', 'error'); return; }
+  rdTenantCode = code;
+  rdPreviewData = null;
+  rdResetApproval();
+  try {
+    const caseData = await api.reconCase(code, month);
+    rdCase = caseData;
+    document.getElementById('rd-work')?.classList.remove('hidden');
+    document.getElementById('rd-cycle').textContent = `${caseData.original.label} · ${caseData.label}`;
+    document.getElementById('rd-tenant').textContent =
+      `${caseData.tenant.tenant_code} — ${caseData.tenant.name || ''} · ${caseData.tenant.property_name || ''} ${caseData.tenant.unit_label || ''} · ${caseData.tenant.status || ''}`;
+    rdRenderOriginal(caseData);
+
+    rdSetVal('rd-ch-rent', caseData.charges.monthly_rent);
+    rdSetVal('rd-ch-secdep', caseData.charges.security_deposit_due);
+    rdSetVal('rd-ch-watdep', caseData.charges.water_deposit_due);
+    rdSetVal('rd-ch-garbage', caseData.charges.garbage_fee_amount);
+    rdSetVal('rd-ch-water', caseData.charges.water_consume_due);
+    rdSetVal('rd-ch-penalty', caseData.charges.penalty);
+    rdSetVal('rd-ch-agreement', caseData.charges.agreement_fee);
+    rdSetVal('rd-ch-flatwater', caseData.charges.water_charge_amount ?? 0);
+    rdSetVal('rd-ch-flatwater-paid', caseData.charges.water_charge_paid ?? 0);
+    const waterField = document.getElementById('rd-ch-water');
+    if (waterField) {
+      waterField.disabled = !!caseData.charges.water_from_invoice;
+      waterField.title = caseData.charges.water_from_invoice
+        ? 'Set by the recorded water invoice — edit or void the invoice in the water register instead.'
+        : '';
+    }
+    rdSetVal('rd-of-arrears', caseData.opening.arrears);
+    rdSetVal('rd-of-advance', caseData.opening.opening_advance_rent);
+    rdSetVal('rd-of-advance-until', caseData.opening.advance_rent_until || '');
+    rdSetVal('rd-of-credit', caseData.opening.credit_balance);
+    rdSetVal('rd-of-advbal', caseData.opening.advance_rent_balance);
+
+    document.getElementById('rd-receipts-total').textContent =
+      `${caseData.receipts.length} receipt(s) · KES ${rdKsh(caseData.consolidated.total_received)} received`;
+    rdRenderAllocEditor(caseData);
+
+    document.getElementById('rd-compare-tbody').innerHTML =
+      '<tr><td colspan="4" class="text-slate-400">Run "1 · Preview Corrections" to compare original and corrected figures.</td></tr>';
+    rdRenderChecklist({ checklist: [
+      { id: 'receipts_retrieved', label: `All ${caseData.receipts.length} original receipts retrieved and verified`, auto: true, ok: caseData.receipts.length > 0 },
+      { id: 'identity_retained', label: 'Original receipt numbers, dates and references retained (locked)', auto: true, ok: true },
+    ] });
+    rdRenderFlags({ flags: [] });
+    document.getElementById('rd-hint').textContent = 'Nothing is written until Final Approval & Save.';
+
+    // Legacy panel follows the same tenant for the signed-counter path.
+    const prev = await api.reconciliationPreview(code);
+    rdPreview = null;
+    const prevVals = prev.previous || {};
+    const counters = document.getElementById('rd-counters');
+    if (counters) counters.innerHTML = Object.entries(prevVals).map(([k, v]) =>
+      `<div class="p-2 rounded border border-slate-700"><span class="text-slate-400 text-[10px] uppercase">${escapeHtml(k.replaceAll('_', ' '))}</span><br><b>${escapeHtml(String(v ?? '—'))}</b></div>`).join('');
+    rdSetVal('rd-arrears', prevVals.arrears ?? 0);
+    rdSetVal('rd-rent-paid', prevVals.rent_paid_this_month ?? 0);
+    rdSetVal('rd-advance', prevVals.advance_rent_balance ?? 0);
+    rdSetVal('rd-advance-until', prevVals.advance_rent_until || '');
+    rdSetVal('rd-credit', prevVals.credit_balance ?? 0);
+    rdSetVal('rd-garbage-paid', prevVals.garbage_fee_paid ?? 0);
+    rdSetVal('rd-water-paid', prevVals.water_charge_paid ?? 0);
+    rdSetVal('rd-status', prev.tenant.status || 'Active');
+    document.getElementById('rd-apply-btn')?.classList.add('hidden');
+    document.getElementById('rd-preview-box')?.classList.add('hidden');
+    renderReconciliationAudit((prev.audit_history || []).concat(
+      (caseData.reconciliation?.saves || []).map((s) => ({
+        created_at: s.created_at, actor: s.actor,
+        details: { reason: s.details?.reason || 'allocation reconciliation', corrected_value: s.details?.counters || {} },
+      }))));
+  } catch (err) { showToast(err.message || 'Failed to open case', 'error'); }
+}
+
+async function rdRunPreview() {
+  if (!rdCase) return;
+  try {
+    const data = await api.reconPreview(rdTenantCode, {
+      month: rdScope().month,
+      receipts: rdAllocFromForm(),
+      charges: rdChargesFromForm(),
+      opening: rdOpeningFromForm(),
+      explanation: document.getElementById('rd-explanation')?.value.trim() || null,
+    });
+    rdPreviewData = data;
+    rdRenderComparison(data);
+    rdRenderChecklist(data);
+    rdRenderFlags(data);
+    document.getElementById('rd-hint').textContent = 'Preview only — nothing written. Review, then Management Approval.';
+    document.getElementById('rd-approve-btn').disabled = false;
+    showToast('Preview computed from the live report figures. Nothing was written.', 'success');
+  } catch (err) {
+    rdPreviewData = null;
+    rdResetApproval();
+    showToast(err.message || 'Preview failed', 'error');
+  }
+}
+
+async function rdManagementApproval() {
+  if (!rdPreviewData) { showToast('Run the preview first.', 'error'); return; }
+  const boxes = document.querySelectorAll('#rd-checklist input[type="checkbox"]');
+  const unticked = Array.from(boxes).filter((b) => !b.checked);
+  if (unticked.length) {
+    showToast(`Tick every verification item first (${unticked.length} remaining).`, 'error');
+    return;
+  }
+  const explanation = (document.getElementById('rd-explanation')?.value || '').trim();
+  if (explanation.length < 20) {
+    showToast('Record the management explanation before approving.', 'error');
+    return;
+  }
+  rdApproved = true;
+  document.getElementById('rd-save-btn').disabled = false;
+  document.getElementById('rd-hint').textContent =
+    'Management approval recorded in this session. Final Approval & Save now writes the correction permanently.';
+  showToast('Management approval recorded. Final Approval & Save is now enabled.', 'success');
+}
+
+async function rdFinalSave() {
+  if (!rdCase || !rdPreviewData) return;
+  if (!rdApproved) { showToast('Complete Management Approval first.', 'error'); return; }
+  const explanation = (document.getElementById('rd-explanation')?.value || '').trim();
+  const reason = (document.getElementById('rd-reason')?.value || '').trim();
+  const verification = (document.getElementById('rd-verification')?.value || '').trim();
+  if (reason.length < 10) { showToast('A reason of at least 10 characters is required (field at the bottom panel).', 'error'); return; }
+  const checklist = {};
+  document.querySelectorAll('#rd-checklist input[type="checkbox"]').forEach((b) => {
+    if (b.checked) checklist[b.dataset.rdCheck] = true;
+  });
+  if (!confirm(`FINAL APPROVAL & SAVE — ${rdTenantCode} (${rdScope().month})\n\nThis permanently records the approved allocation as the authoritative figures of the Enhanced Monthly Report.\n\n• Receipt numbers, dates, amounts and references are never changed.\n• The full before/after allocation is written to the audit trail with your username.\n• No tenant is notified and no message is sent.\n\nContinue?`)) return;
+  try {
+    const r = await api.reconSave(rdTenantCode, {
+      month: rdScope().month,
+      receipts: rdAllocFromForm(),
+      charges: rdChargesFromForm(),
+      opening: rdOpeningFromForm(),
+      reason,
+      verification_note: verification || null,
+      explanation,
+      checklist,
+      confirmed: true,
+    });
+    showToast(r.already_saved
+      ? 'Already saved earlier — no changes applied twice.'
+      : `Saved. ${rdTenantCode} is RECONCILED – SAVED for ${rdScope().month}.`, 'success');
+    await rdOpenCase(rdTenantCode);
+    await rdLoadUnits();
+  } catch (err) {
+    showToast(err.message || 'Final Approval & Save failed', 'error');
+  }
+}
+
 async function loadReconciliationDesk() {
   if (!isAdmin()) { showToast('Management access required.', 'error'); showView('dashboard'); return; }
+  await initReconciliationScope();
   const s = document.getElementById('rd-search');
   if (s && !s.dataset.rdBound) {
     s.dataset.rdBound = '1';
     document.getElementById('rd-search-btn')?.addEventListener('click', searchReconciliationTenants);
     s.addEventListener('keydown', (e) => { if (e.key === 'Enter') searchReconciliationTenants(); });
     document.getElementById('rd-refresh')?.addEventListener('click', () => rdTenantCode && openReconciliationTenant(rdTenantCode));
-    document.getElementById('rd-preview-btn')?.addEventListener('click', previewReconciliationCorrection);
+    document.getElementById('rd-legacy-preview-btn')?.addEventListener('click', previewReconciliationCorrection);
     document.getElementById('rd-apply-btn')?.addEventListener('click', applyReconciliationCorrection);
+    // Advanced workflow
+    document.getElementById('rd-load-units')?.addEventListener('click', rdLoadUnits);
+    document.getElementById('rd-units-refresh')?.addEventListener('click', rdLoadUnits);
+    document.getElementById('rd-preview-btn')?.addEventListener('click', rdRunPreview);
+    document.getElementById('rd-approve-btn')?.addEventListener('click', rdManagementApproval);
+    document.getElementById('rd-save-btn')?.addEventListener('click', rdFinalSave);
+    ['rd-ch-rent', 'rd-ch-secdep', 'rd-ch-watdep', 'rd-ch-garbage', 'rd-ch-agreement',
+      'rd-ch-flatwater', 'rd-ch-flatwater-paid', 'rd-of-arrears', 'rd-of-advance',
+      'rd-of-credit', 'rd-of-advbal'].forEach((id) => {
+      document.getElementById(id)?.addEventListener('input', () => { rdResetApproval(); });
+    });
+    document.getElementById('rd-explanation')?.addEventListener('input', rdResetApproval);
+    document.getElementById('rd-month')?.addEventListener('change', () => {
+      document.getElementById('rd-units-box')?.classList.add('hidden');
+    });
+    document.getElementById('rd-property')?.addEventListener('change', () => {
+      document.getElementById('rd-units-box')?.classList.add('hidden');
+    });
   }
 }
 
@@ -5840,7 +6286,7 @@ async function searchReconciliationTenants() {
     box.innerHTML = tenants.length
       ? tenants.map((t) => `<button type="button" class="qc-btn text-xs text-left" data-code="${escapeHtml(t.tenant_code)}">${escapeHtml(t.tenant_code)} — ${escapeHtml(t.name || '')} · ${escapeHtml(t.property_name || '')} ${escapeHtml(t.unit_label || '')}</button>`).join('')
       : '<div class="text-xs text-slate-400">No matching tenancy.</div>';
-    box.querySelectorAll('[data-code]').forEach((b) => b.addEventListener('click', () => openReconciliationTenant(b.dataset.code)));
+    box.querySelectorAll('[data-code]').forEach((b) => b.addEventListener('click', () => rdOpenCase(b.dataset.code)));
   } catch (err) { showToast(err.message || 'Search failed', 'error'); }
 }
 
@@ -5899,11 +6345,11 @@ async function previewReconciliationCorrection() {
       <div class="p-2 rounded border border-emerald-700">Closing after: <b>${fmt(p.after?.closing_balance)}</b></div>
       <div class="p-2 rounded border border-slate-700">Outstanding now: <b>${fmt(p.before?.current_outstanding)}</b></div>
       <div class="p-2 rounded border border-slate-700">Overpayment after: <b>${fmt(p.after?.overpayment)}</b></div>`;
-    const flags = document.getElementById('rd-flags');
+    const flags = document.getElementById('rd-legacy-flags');
     if (flags) flags.innerHTML = p.flags?.length
       ? p.flags.map((f) => `<div>⚠ ${escapeHtml(f.message)}</div>`).join('')
       : '<div class="text-emerald-300">No verification flags — figures agree with cycle receipts.</div>';
-    document.getElementById('rd-hint').textContent = p.requires_verification_note
+    document.getElementById('rd-legacy-hint').textContent = p.requires_verification_note
       ? 'Verification flags present — add a verification note before applying.'
       : 'Preview only. Nothing has been written.';
     document.getElementById('rd-apply-btn')?.classList.remove('hidden');

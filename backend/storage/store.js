@@ -1269,15 +1269,19 @@ function chargePaymentAmount(p) {
   const bd = allocationOf(p);
   if (!bd) return amt;
   const deposit = Math.max(0, Number(bd.depositSettled || 0));
+  // A refundable water deposit is held money, exactly like the security
+  // deposit: never cash for the cycle being billed.
+  const waterDeposit = Math.max(0, Number(bd.waterDepositSettled || 0));
   const agreement = Math.max(0, Number(bd.agreementSettled || 0));
   // Explicit advance portions are future money, never this cycle's cash.
   const advance = Math.max(0, Number(bd.advanceSettled || 0));
   // Legacy snapshots without any settlement fields are preserved as-is.
   const hasBreakdown = ['rentSettled', 'depositSettled', 'garbageFeeSettled',
-    'waterSettled', 'arrearsSettled', 'penaltySettled', 'advanceSettled']
+    'waterSettled', 'arrearsSettled', 'penaltySettled', 'advanceSettled',
+    'waterDepositSettled']
     .some((k) => bd[k] !== undefined && bd[k] !== null);
   if (!hasBreakdown) return amt;
-  return roundMoney(Math.max(0, amt - deposit - agreement - advance));
+  return roundMoney(Math.max(0, amt - deposit - waterDeposit - agreement - advance));
 }
 
 /**
@@ -1427,7 +1431,28 @@ function allocationOutstandingComponents(alloc) {
   const n = (v) => Number(v || 0);
   return roundMoney(n(alloc?.remainingRent) + n(alloc?.remainingArrears) + n(alloc?.remainingGarbage) +
     n(alloc?.remainingWater) + n(alloc?.remainingPenalties) + n(alloc?.remainingMaintenance) +
-    n(alloc?.remainingOther) + n(alloc?.remainingDeposit) + n(alloc?.remainingAgreement));
+    n(alloc?.remainingOther) + n(alloc?.remainingDeposit) + n(alloc?.remainingWaterDeposit) +
+    n(alloc?.remainingAgreement));
+}
+
+/**
+ * Reconciliation preview support: the final-outstanding evidence pass holds a
+ * snapshot of each tenant's latest payment allocation. When management proposes
+ * a corrected allocation, that snapshot must be substituted too — otherwise the
+ * evidence-gated adjustments (e.g. "deposit fully settled by this receipt")
+ * would be previewed against the OLD allocation and disagree with the saved
+ * report. Live rows are never mutated: the maps are cloned.
+ */
+function overrideEvidenceAllocations(evidence, overrides) {
+  if (!evidence || !overrides) return evidence;
+  const latestPaymentByTenant = new Map(evidence.latestPaymentByTenant || []);
+  for (const [code, o] of Object.entries(overrides)) {
+    const latest = latestPaymentByTenant.get(code);
+    if (latest && o && o.payments && o.payments[latest.id]) {
+      latestPaymentByTenant.set(code, { ...latest, allocation_breakdown: o.payments[latest.id] });
+    }
+  }
+  return { ...evidence, latestPaymentByTenant };
 }
 
 function deriveFinalOutstanding(tenant, options = {}) {
@@ -3131,6 +3156,109 @@ async function allocateAdvanceRent(tenantCode, excessAmount, selectedMonths = nu
     requestedAmount: requested,
     availableAdvance: newAdvanceBalance,
   };
+}
+
+/**
+ * Advanced reconciliation desk — the ONE write path for management-approved
+ * per-receipt allocation corrections. Runs as a single transaction:
+ *   1. rewrites payments.allocation_breakdown (receipt number, date, amount and
+ *      M-Pesa / bank reference are immutable and never touched),
+ *   2. writes the management-signed tenant counters,
+ *   3. records an audited `reconciliation_allocation` row (full before/after of
+ *      every receipt) and, when counters change, a `reconciliation_correction`
+ *      row so existing signed-counter surfaces stay consistent.
+ * Rollback on any failure: a reconciliation is all-or-nothing.
+ */
+async function applyReconciliationSave({
+  tenantCode, actor, month, reason, verificationNote, explanation, checklist,
+  allocations, counters, counterBefore, snapshotFixes, fingerprint, flags,
+}) {
+  const client = await pool.connect();
+  const paymentChanges = [];
+  try {
+    await client.query('BEGIN');
+    for (const a of allocations || []) {
+      const cur = await client.query(
+        `SELECT id, amount, receipt_number, payment_date, mpesa_reference, allocation_breakdown
+           FROM payments WHERE id = $1 AND tenant_code = $2 FOR UPDATE`,
+        [a.payment_id, tenantCode]
+      );
+      const row = cur.rows[0];
+      if (!row) throw new Error(`Payment ${a.payment_id} does not belong to ${tenantCode}`);
+      let before = row.allocation_breakdown;
+      try { if (typeof before === 'string') before = JSON.parse(before); } catch (_) { before = null; }
+      before = before || {};
+      const after = { ...before, ...a.breakdown };
+      await client.query(
+        `UPDATE payments SET allocation_breakdown = $2, overpayment_amount = $3 WHERE id = $1`,
+        [a.payment_id, JSON.stringify(after), Number(a.overpayment_amount || 0)]
+      );
+      paymentChanges.push({
+        payment_id: row.id,
+        receipt_number: row.receipt_number,
+        payment_date: row.payment_date ? String(row.payment_date).slice(0, 10) : '',
+        mpesa_reference: row.mpesa_reference,
+        amount: Number(row.amount || 0),
+        before, after,
+      });
+    }
+
+    if (counters && Object.keys(counters).length) {
+      const fields = [];
+      const values = [];
+      let i = 1;
+      for (const [k, v] of Object.entries(counters)) {
+        fields.push(`${k} = $${i++}`);
+        values.push(v);
+      }
+      values.push(tenantCode);
+      await client.query(
+        `UPDATE tenants SET ${fields.join(', ')}, updated_at = NOW() WHERE tenant_code = $${i}`,
+        values
+      );
+    }
+
+    const savedAt = new Date().toISOString();
+    const allocAudit = await client.query(
+      `INSERT INTO audit_log (actor, action, entity_type, entity_id, details)
+       VALUES ($1, 'reconciliation_allocation', 'tenant', $2, $3) RETURNING id`,
+      [actor ?? null, tenantCode, JSON.stringify({
+        tenant_code: tenantCode, month, fingerprint, reason, verification_note: verificationNote || null,
+        explanation: explanation || null, checklist: checklist || null, flags: flags || [],
+        allocations: paymentChanges, counters: counters || {}, counter_before: counterBefore || {},
+        snapshot_fixes: snapshotFixes || null, saved_at: savedAt,
+      })]
+    );
+    let correctionAuditId = null;
+    if (counters && Object.keys(counters).length) {
+      const corr = await client.query(
+        `INSERT INTO audit_log (actor, action, entity_type, entity_id, details)
+         VALUES ($1, 'reconciliation_correction', 'tenant', $2, $3) RETURNING id`,
+        [actor ?? null, tenantCode, JSON.stringify({
+          tenant_code: tenantCode,
+          date: savedAt.slice(0, 10),
+          reason, verification_note: verificationNote || null,
+          flags: [], period: month,
+          previous_value: counterBefore || {}, corrected_value: counters,
+          explanation: explanation || null,
+          source: 'reconciliation_desk_allocation',
+        })]
+      );
+      correctionAuditId = corr.rows[0].id;
+    }
+    await client.query('COMMIT');
+    return {
+      audit_id: allocAudit.rows[0].id,
+      correction_audit_id: correctionAuditId,
+      payment_changes: paymentChanges,
+      saved_at: savedAt,
+    };
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch (_) { /* already rolled back */ }
+    throw err;
+  } finally {
+    client.release();
+  }
 }
 
 function fullMonthsFromPlan(coverage) {
@@ -7210,7 +7338,16 @@ async function buildLandlordPack(month, housePaybill = null) {
   } catch (_) { /* reporting stays additive */ }
   return { commission, collections, otherExpenses, charges, waterByHouse: waterByHouse.filter(Boolean), waterTotals, utilizations };
 }
-async function buildEnhancedMonthlyReport(month, housePaybill) {
+/**
+ * Enhanced monthly report for a billing month (optionally one property).
+ *
+ * `overrides` is the reconciliation-desk preview hook: `{ [tenant_code]: {
+ * tenant: {...counter values}, payments: { [payment_id]: allocationBreakdown } } }`.
+ * When supplied, the report is computed as if those management-proposed values
+ * were already saved — so a preview and the saved report can never disagree.
+ * Without overrides the behaviour is byte-identical to before.
+ */
+async function buildEnhancedMonthlyReport(month, housePaybill, overrides = null) {
   const monthStart = `${month}-01`;
   const d = new Date(`${month}-15T12:00:00`);
   d.setMonth(d.getMonth() + 1);
@@ -7227,7 +7364,8 @@ async function buildEnhancedMonthlyReport(month, housePaybill) {
   // fields only. Payment rows, receipts, references and allocations stay as
   // stored; only the effective Rent Paid / water charge used by the report can
   // carry an audited adjustment.
-  const finalOutstandingEvidence = await collectFinalOutstandingEvidence(month);
+  const finalOutstandingEvidence = overrideEvidenceAllocations(
+    await collectFinalOutstandingEvidence(month), overrides);
 
   // 2. All approved payments belonging to this period — by billing_period
   // (the authoritative "which month does this money settle" tag, captures
@@ -7351,9 +7489,16 @@ async function buildEnhancedMonthlyReport(month, housePaybill) {
   let totalOpeningArrears = 0, totalOpeningAdvance = 0, totalMonthlyCharges = 0;
   let totalOutstanding = 0, totalAdvance = 0;
 
-  for (const t of tenantRes.rows) {
-    const tenantPayments = paymentsByTenant[t.tenant_code] || [];
-    const tenantPenalties = penaltiesByTenant[t.tenant_code] || [];
+  for (const tRaw of tenantRes.rows) {
+    // Reconciliation-desk preview: management-proposed counters and allocation
+    // snapshots are layered over the live rows so the preview is computed by
+    // THIS code path (identical to the saved report). No override -> no change.
+    const override = overrides && overrides[tRaw.tenant_code] ? overrides[tRaw.tenant_code] : null;
+    const t = override && override.tenant ? { ...tRaw, ...override.tenant } : tRaw;
+    const tenantPayments = (paymentsByTenant[tRaw.tenant_code] || []).map((p) => (
+      override && override.payments && override.payments[p.id]
+        ? { ...p, allocation_breakdown: override.payments[p.id] } : p));
+    const tenantPenalties = penaltiesByTenant[tRaw.tenant_code] || [];
 
     // Vacant unit
     if (t.status === 'Vacant') {
@@ -7429,11 +7574,15 @@ async function buildEnhancedMonthlyReport(month, housePaybill) {
       const allocWater = n(bd && bd.waterSettled);
       const allocPenalty = n(bd && bd.penaltySettled);
       const allocDeposit = n(bd && bd.depositSettled);
+      // Refundable water deposit — a separate held-money category, never rent,
+      // never water consumption. Combined with the security deposit only at the
+      // report's Refundable Deposits column; the split stays in the records.
+      const allocWaterDeposit = n(bd && bd.waterDepositSettled);
       const allocArrears = n(bd && bd.arrearsSettled);
       const isDepositType = (p.payment_type || 'rent') === 'deposit';
       // Charge-applied portion (money that settled rent/charges, not deposit).
       const chargeAllocated = allocRent + allocGarbage + allocWater + allocPenalty;
-      const allocatedSum = allocRent + allocGarbage + allocWater + allocPenalty + allocDeposit + allocArrears;
+      const allocatedSum = allocRent + allocGarbage + allocWater + allocPenalty + allocDeposit + allocWaterDeposit + allocArrears;
       const paymentAmount = Number(p.amount || 0);
       // Genuine excess paid by the tenant is an advance/overpayment, not a
       // discarded amount. Legacy rows without a snapshot treat the full
@@ -7464,6 +7613,7 @@ async function buildEnhancedMonthlyReport(month, housePaybill) {
         alloc_water: allocWater,
         alloc_penalty: allocPenalty,
         alloc_deposit: isDepositType ? paymentAmount : allocDeposit,
+        alloc_water_deposit: isDepositType ? 0 : allocWaterDeposit,
         alloc_arrears: allocArrears,
         alloc_overpayment: allocOverpayment,
         charge_allocated: chargeAllocated,
@@ -7489,6 +7639,9 @@ async function buildEnhancedMonthlyReport(month, housePaybill) {
       .filter((d) => d.payment_type !== 'deposit')
       .reduce((s, d) => s + d.alloc_deposit, 0);
     const depositPaid = depositFromType + depositFromAlloc;
+    // Refundable water deposit held this period (distinct category; combined
+    // with the security deposit only for the Refundable Deposits column).
+    const waterDepositPaid = paymentDetail.reduce((s, d) => s + Number(d.alloc_water_deposit || 0), 0);
 
     // Money applied to this period's charges (rent + garbage + water +
     // penalties). Deposits are reported separately and never settle rent.
@@ -7537,7 +7690,11 @@ async function buildEnhancedMonthlyReport(month, housePaybill) {
     const miMonth = miD ? `${miD.getFullYear()}-${String(miD.getMonth() + 1).padStart(2, '0')}` : null;
     const notYetMovedIn = miMonth && miMonth > month;
     const depositStillOwed = Math.max(0, Number(t.deposit_amount || 0) - Number(t.deposit_paid || 0));
-    const depositDue = notYetMovedIn ? 0 : (depositPaid + depositStillOwed);
+    const securityDepositDue = notYetMovedIn ? 0 : (depositPaid + depositStillOwed);
+    const waterDepositStillOwed = Math.max(0, Number(t.water_deposit_amount || 0) - Number(t.water_deposit_paid || 0));
+    const waterDepositDue = notYetMovedIn ? 0 : (waterDepositPaid + waterDepositStillOwed);
+    // Refundable Deposits column = security + refundable water deposit combined.
+    const depositDue = Number((securityDepositDue + waterDepositDue).toFixed(2));
     const rentCharge = billedRent;
     let rentDueTotal = Number((rentCharge + waterDue + garbageDue + penaltyTotal + balanceBf).toFixed(2));
 
@@ -7605,6 +7762,10 @@ async function buildEnhancedMonthlyReport(month, housePaybill) {
       house_paybill_number: t.house_paybill_number || '',
       tenant_name: t.name,
       telephone: t.phone_number || '', deposit: depositDue, water: waterDue,
+      // Refundable deposits kept distinguishable underneath the combined
+      // Refundable Deposits figure (security vs refundable water deposit).
+      deposit_security: securityDepositDue, deposit_water: waterDepositDue,
+      deposit_water_paid: waterDepositPaid,
       garbage: garbageDue, penalty: penaltyTotal, monthly_rent: rentCharge,
       balance_bf: balanceBf, rent_due: rentDueTotal, rent_paid: rentPaidFull,
       receipt_no: listReceipts, transaction_ref: listRefs, payment_date: listDates,
@@ -7635,7 +7796,7 @@ async function buildEnhancedMonthlyReport(month, housePaybill) {
     totalRentDue += rentDueTotal;
     totalRentPaid += rentPaidFull;
     totalRentPaidCash += rentPaidCash;
-    totalDepositCollected += depositPaid;
+    totalDepositCollected += depositPaid + waterDepositPaid;
     totalWaterCharges += waterDue;
     totalWaterCollected += paymentDetail.reduce((s, d) => s + d.alloc_water, 0);
     totalGarbageCharges += garbageDue;
@@ -9692,7 +9853,10 @@ async function getTenancyPaymentHistory(archiveId) {
       rent_amount: rentAmount,
       deposit_paid: depositPaid,
       deposit_amount: Number(a.deposit_amount || snap.deposit_amount || 0),
-      water_deposit: null, // no separate water deposit concept in this system
+      // Refundable water deposit is a first-class category since the water
+      // deposit migration; older snapshots predate it and stay null ("—").
+      water_deposit: snap && snap.water_deposit_amount != null
+        ? Number(snap.water_deposit_amount) : null,
       status: 'Archived — tenancy closed',
       exit_date: a.move_out_date,
       exit_reason: a.exit_reason,
@@ -12137,6 +12301,7 @@ module.exports = {
   transitionArrangement,
   closeArrangementsForVacancy,
   allocateAdvanceRent,
+  applyReconciliationSave,
   allocateCreditBalance,
   applyCreditBalance,
   monthlyBillingObligation,

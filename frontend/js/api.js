@@ -455,6 +455,20 @@ export const api = {
   reconciliationCorrect(code, body) {
     return request(`/reconciliation/tenants/${encodeURIComponent(code)}/correct`, { method: 'POST', body: JSON.stringify(body) });
   },
+  // Advanced reconciliation desk (property + month + per-receipt allocation)
+  reconUnits(month, housePaybill) {
+    const qs = `?month=${encodeURIComponent(month)}${housePaybill ? `&house_paybill=${encodeURIComponent(housePaybill)}` : ''}`;
+    return request(`/reconciliation/units${qs}`);
+  },
+  reconCase(code, month) {
+    return request(`/reconciliation/units/${encodeURIComponent(code)}/case?month=${encodeURIComponent(month)}`);
+  },
+  reconPreview(code, body) {
+    return request(`/reconciliation/units/${encodeURIComponent(code)}/preview`, { method: 'POST', body: JSON.stringify(body) });
+  },
+  reconSave(code, body) {
+    return request(`/reconciliation/units/${encodeURIComponent(code)}/save`, { method: 'POST', body: JSON.stringify(body) });
+  },
   getNotifications() {
     return request('/notifications');
   },

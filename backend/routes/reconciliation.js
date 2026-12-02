@@ -392,4 +392,254 @@ async function sendPreviewInternal(tenant, patch, reason, verificationNote, flag
   };
 }
 
+// ══ ADVANCED RECONCILIATION — property + month + per-receipt allocation ══════
+// Workflow: scope → case → preview → management approval → Final Approval &
+// Save. Only /save writes. Everything else is arithmetic over the real report
+// builder (reconciliationEngine), so the preview and the saved November-style
+// Enhanced Monthly Report can never disagree.
+
+const engine = require('../services/reconciliationEngine');
+const MONTH_RE = /^\d{4}-\d{2}$/;
+
+function requireMonth(res, month) {
+  if (!MONTH_RE.test(String(month || ''))) {
+    res.status(400).json({ error: 'month must be YYYY-MM' });
+    return false;
+  }
+  return true;
+}
+
+// ── property + reporting-month dashboard (read-only) ─────────────────────────
+router.get('/units', async (req, res) => {
+  try {
+    const month = String(req.query.month || '');
+    const housePaybill = String(req.query.house_paybill || '').trim();
+    if (!requireMonth(res, month)) return;
+    if (!housePaybill) return res.status(400).json({ error: 'house_paybill is required' });
+    const report = await store.buildEnhancedMonthlyReport(month, housePaybill);
+    const units = (report.units || []).filter((u) => u.tenant_code && u.status !== 'VACANT');
+    const saves = await query(
+      `SELECT entity_id AS tenant_code, details::text AS details, created_at::text AS created_at, actor
+         FROM audit_log
+        WHERE action = 'reconciliation_allocation'
+          AND CASE WHEN details ~ '^\\s*[{[]' THEN details::jsonb->>'month' END = $1
+        ORDER BY created_at DESC, id DESC`, [month]);
+    const stateByTenant = {};
+    for (const row of saves.rows) {
+      const code = row.tenant_code;
+      if (!code || stateByTenant[code]) continue;
+      let d = {};
+      try { d = JSON.parse(row.details); } catch (_) { /* ignore */ }
+      stateByTenant[code] = {
+        state: 'RECONCILED – SAVED',
+        saved_at: row.created_at,
+        actor: row.actor,
+        fingerprint: d.fingerprint || null,
+        explanation: d.explanation || null,
+      };
+    }
+    const rows = units.map((u) => ({
+      tenant_code: u.tenant_code,
+      unit_number: u.unit_number,
+      tenant_name: u.tenant_name,
+      total_received: u.total_received,
+      rent_due: u.rent_due,
+      rent_paid: u.rent_paid,
+      outstanding: Math.max(0, Number(u.balance || 0)),
+      overpayment: Math.max(0, -Number(u.balance || 0)),
+      status: u.status,
+      reconciliation: stateByTenant[u.tenant_code] || { state: 'NOT RECONCILED' },
+    }));
+    const reconciled = rows.filter((r) => r.reconciliation.state !== 'NOT RECONCILED').length;
+    res.json({
+      month,
+      house_paybill: housePaybill,
+      property_name: rows[0] ? report.units.find((u) => u.house_paybill_number === housePaybill)?.property_name || '' : '',
+      units: rows,
+      progress: { total: rows.length, reconciled, pending: rows.length - reconciled },
+    });
+  } catch (err) {
+    console.error('[reconciliation] units failed:', err);
+    res.status(500).json({ error: 'Reconciliation dashboard failed: ' + err.message });
+  }
+});
+
+// ── full case file for one unit (read-only) ──────────────────────────────────
+router.get('/units/:code/case', async (req, res) => {
+  try {
+    const month = String(req.query.month || '');
+    if (!requireMonth(res, month)) return;
+    res.json(await engine.buildCase(req.params.code, month));
+  } catch (err) {
+    const code = err.status || 500;
+    if (code !== 500) return res.status(code).json({ error: err.message });
+    console.error('[reconciliation] case failed:', err);
+    res.status(500).json({ error: 'Case file failed: ' + err.message });
+  }
+});
+
+// ── what-if preview: no writes, no documents, no messages ────────────────────
+router.post('/units/:code/preview', async (req, res) => {
+  try {
+    const body = req.body || {};
+    const month = String(body.month || '');
+    if (!requireMonth(res, month)) return;
+    const preview = await engine.previewCase(req.params.code, month,
+      { receipts: body.receipts, charges: body.charges, opening: body.opening },
+      { explanation: body.explanation, checklist: body.checklist });
+    res.json(preview);
+  } catch (err) {
+    const code = err.status || 500;
+    if (code !== 500) return res.status(code).json({ error: err.message, errors: err.errors });
+    console.error('[reconciliation] preview failed:', err);
+    res.status(500).json({ error: 'Preview failed: ' + err.message });
+  }
+});
+
+// ── Final Approval & Save (the ONLY write path) ──────────────────────────────
+router.post('/units/:code/save', async (req, res) => {
+  try {
+    const body = req.body || {};
+    const month = String(body.month || '');
+    if (!requireMonth(res, month)) return;
+    const tenantCode = req.params.code;
+    const tenant = await engine.loadTenant(tenantCode);
+    if (!tenant) return res.status(404).json({ error: 'Tenant not found' });
+
+    const reason = String(body.reason || '').trim();
+    const verificationNote = String(body.verification_note || '').trim();
+    const explanation = String(body.explanation || '').trim();
+    if (reason.length < 10) return res.status(400).json({ error: 'A reason of at least 10 characters is required' });
+    if (explanation.length < 20) {
+      return res.status(400).json({ error: 'A management explanation of at least 20 characters is required before saving' });
+    }
+    for (const pat of engine.RESERVED_REASON_PATTERNS) {
+      if (pat.test(reason)) {
+        return res.status(400).json({
+          error: 'This reason text is reserved for system evidence rules. Describe the reconciliation in your own words.',
+        });
+      }
+    }
+    if (body.confirmed !== true) {
+      return res.status(400).json({ error: 'confirmed:true is required for Final Approval & Save' });
+    }
+
+    const payments = await engine.loadPeriodPayments(tenantCode, month);
+    const proposal = { month, receipts: body.receipts, charges: body.charges, opening: body.opening };
+    const preview = await engine.previewCase(tenantCode, month, proposal, { explanation, checklist: body.checklist });
+    const errors = (preview.flags || []).filter((f) => f.level === 'error');
+    if (errors.length) {
+      return res.status(422).json({ error: errors.map((f) => f.message).join('; '), flags: preview.flags });
+    }
+    // Management attestation: every checklist box must be ticked.
+    const checklistInput = body.checklist || {};
+    const unticked = (preview.checklist || [])
+      .filter((item) => !item.auto && checklistInput[item.id] !== true)
+      .map((item) => item.label);
+    const autoFailed = (preview.checklist || []).filter((item) => item.auto && item.ok !== true).map((item) => item.label);
+    if (autoFailed.length) {
+      return res.status(422).json({ error: 'Automatic checks failed: ' + autoFailed.join('; '), flags: preview.flags, checklist: preview.checklist });
+    }
+    if (unticked.length) {
+      return res.status(422).json({ error: 'Tick every management verification item before saving: ' + unticked.join('; '), checklist: preview.checklist });
+    }
+
+    // Idempotency: the identical approved reconciliation can never be applied twice.
+    const fingerprint = preview.fingerprint;
+    const existing = await query(
+      `SELECT id, created_at::text AS created_at, actor FROM audit_log
+        WHERE action = 'reconciliation_allocation'
+          AND entity_id = $1
+          AND CASE WHEN details ~ '^\\s*[{[]' THEN details::jsonb->>'tenant_code' END = $1
+          AND CASE WHEN details ~ '^\\s*[{[]' THEN details::jsonb->>'month' END = $2
+          AND CASE WHEN details ~ '^\\s*[{[]' THEN details::jsonb->>'fingerprint' END = $3
+        LIMIT 1`, [tenantCode, month, fingerprint]);
+    if (existing.rows.length) {
+      const saved = existing.rows[0];
+      return res.json({
+        ok: true,
+        already_saved: true,
+        tenant_code: tenantCode,
+        month,
+        state: 'RECONCILED – SAVED',
+        saved_at: saved.created_at,
+        audit_id: saved.id,
+        message: 'This exact reconciliation was already saved — nothing was applied again.',
+      });
+    }
+
+    const { allocByPayment, charges, opening } = engine.validateProposal({ payments, proposal });
+    const waterInvoices = await engine.loadWaterInvoices(tenantCode, month);
+    const penalties = await engine.loadPenalties(tenantCode, month);
+    if (charges.water_consume_due == null) {
+      charges.water_consume_due = waterInvoices.length
+        ? engine.money(waterInvoices.reduce((s, w) => s + Number(w.amount || 0), 0))
+        : engine.money(tenant.water_charge_amount);
+    }
+    if (charges.penalty == null) {
+      charges.penalty = engine.money(penalties.reduce((s, p) => s + Number(p.amount || 0), 0));
+    }
+    const oldConsolidated = engine.consolidate(payments,
+      Object.fromEntries(payments.map((p) => [p.id, engine.categoriesOf(engine.parseBd(p.allocation_breakdown), p.amount, p.payment_type)])));
+    const fixes = engine.snapshotPlan(payments, allocByPayment, charges, opening.arrears ?? Number(tenant.arrears || 0));
+    const isCurrentCycle = cycleOf(tenant) === month;
+    const { counters, counterBefore } = engine.counterChanges(tenant, charges, opening, {
+      totals: preview.consolidated.categories,
+      oldTotals: oldConsolidated.categories,
+      isCurrentCycle,
+    });
+
+    const allocations = payments.map((p) => {
+      const alloc = allocByPayment[p.id];
+      return {
+        payment_id: p.id,
+        breakdown: engine.breakdownFor(p, alloc, fixes[p.id] || {}),
+        overpayment_amount: alloc.advance || 0,
+      };
+    });
+
+    const saved = await store.applyReconciliationSave({
+      tenantCode,
+      actor: req.user?.username || 'system',
+      month,
+      reason,
+      verificationNote,
+      explanation,
+      checklist: body.checklist || null,
+      allocations,
+      counters,
+      counterBefore,
+      snapshotFixes: {
+        opening_arrears_snapshot: opening.arrears ?? null,
+        billed_rent: charges.monthly_rent ?? null,
+        chain: 'remaining* rebuilt in payment_date order',
+      },
+      fingerprint,
+      flags: preview.flags || [],
+    });
+
+    // The saved report row is re-read from the live builder: it IS the authority.
+    const after = await engine.buildCase(tenantCode, month);
+    res.json({
+      ok: true,
+      already_saved: false,
+      tenant_code: tenantCode,
+      month,
+      state: 'RECONCILED – SAVED',
+      saved_at: saved.saved_at,
+      audit_id: saved.audit_id,
+      correction_audit_id: saved.correction_audit_id,
+      counters_changed: counters,
+      payment_changes: saved.payment_changes,
+      case: after,
+      message: 'Reconciliation saved. The Enhanced Monthly Report now shows these figures whenever it is opened or downloaded.',
+    });
+  } catch (err) {
+    const code = err.status || 500;
+    if (code !== 500) return res.status(code).json({ error: err.message, errors: err.errors });
+    console.error('[reconciliation] save failed:', err);
+    res.status(500).json({ error: 'Final Approval & Save failed: ' + err.message });
+  }
+});
+
 module.exports = router;

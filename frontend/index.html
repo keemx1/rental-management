@@ -4775,21 +4775,149 @@
     </div>
 
     <div class="glass-panel p-4">
-      <h3 class="font-orbitron text-lg text-white mb-3">Find a tenancy</h3>
-      <div class="flex flex-wrap gap-2 items-center">
-        <input id="rd-search" class="cyber-input !py-1 flex-1 min-w-56" placeholder="Unit code or tenant name (min 2 characters)" />
-        <button type="button" id="rd-search-btn" class="qc-btn qc-btn-primary text-xs">Search</button>
+      <h3 class="font-orbitron text-lg text-white mb-3">1 · Reconciliation scope</h3>
+      <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
+        <div>
+          <label class="form-label">Reporting month</label>
+          <select id="rd-month" class="cyber-input"></select>
+        </div>
+        <div>
+          <label class="form-label">Property</label>
+          <select id="rd-property" class="cyber-input"><option value="">Select property</option></select>
+        </div>
+        <div>
+          <label class="form-label">Unit / tenant</label>
+          <div class="flex flex-wrap gap-2 items-center">
+            <input id="rd-search" class="cyber-input !py-1 flex-1 min-w-40" placeholder="Unit code or tenant name (min 2 characters)" />
+            <button type="button" id="rd-search-btn" class="qc-btn qc-btn-primary text-xs">Search</button>
+          </div>
+        </div>
+      </div>
+      <div class="mt-3 flex flex-wrap items-center gap-3">
+        <button type="button" id="rd-load-units" class="qc-btn text-xs">Load unit list</button>
+        <span id="rd-progress" class="text-xs font-mono text-slate-400"></span>
       </div>
       <div id="rd-results" class="mt-3 grid grid-cols-1 md:grid-cols-3 gap-2"></div>
     </div>
 
+    <div id="rd-units-box" class="glass-panel p-4 hidden">
+      <div class="flex items-center justify-between gap-3 mb-3">
+        <h3 class="font-orbitron text-lg text-white">2 · Property reconciliation dashboard <span id="rd-units-scope" class="text-xs font-mono text-slate-400"></span></h3>
+        <button type="button" id="rd-units-refresh" class="qc-btn text-xs">Refresh</button>
+      </div>
+      <div class="overflow-x-auto">
+        <table class="cyber-table text-xs">
+          <thead>
+            <tr>
+              <th>Unit</th><th>Tenant</th><th>Total received</th><th>Outstanding</th>
+              <th>Overpayment</th><th>Report status</th><th>Reconciliation</th><th></th>
+            </tr>
+          </thead>
+          <tbody id="rd-units-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+
     <div id="rd-work" class="hidden space-y-6">
+      <!-- ORIGINAL report figures — read-only -->
       <div class="glass-panel p-4">
         <div class="flex flex-wrap items-center justify-between gap-3 mb-3">
-          <h3 class="font-orbitron text-lg text-white">Signed counters <span id="rd-cycle" class="text-xs font-mono text-slate-400"></span></h3>
-          <button type="button" id="rd-refresh" class="qc-btn text-xs">Refresh</button>
+          <h3 class="font-orbitron text-lg text-white">3 · Original report — <span class="text-amber-400">NOT YET CORRECTED</span></h3>
+          <span id="rd-cycle" class="text-xs font-mono text-slate-400"></span>
         </div>
         <div id="rd-tenant" class="text-sm font-mono text-slate-300 mb-3"></div>
+        <div id="rd-original" class="grid grid-cols-2 md:grid-cols-4 gap-2"></div>
+        <p class="text-[11px] text-slate-500 mt-2">Retrieved from the Enhanced Monthly Report for the selected month. Nothing here is changed during retrieval — figures move only after Final Approval & Save.</p>
+      </div>
+
+      <!-- Charges + opening balances -->
+      <div class="glass-panel p-4">
+        <h3 class="font-orbitron text-lg text-white mb-1">4 · Charges & opening balances</h3>
+        <p class="text-xs text-slate-400 mb-3">Confirm the correct charges for this unit and month. Refundable deposits are held in separate categories and are never rental income.</p>
+        <div class="grid grid-cols-2 md:grid-cols-4 gap-3">
+          <div><label class="form-label">Monthly rent</label><input type="number" min="0" step="0.01" id="rd-ch-rent" class="cyber-input" /></div>
+          <div><label class="form-label">Security deposit (refundable)</label><input type="number" min="0" step="0.01" id="rd-ch-secdep" class="cyber-input" /></div>
+          <div><label class="form-label">Water deposit (refundable)</label><input type="number" min="0" step="0.01" id="rd-ch-watdep" class="cyber-input" /></div>
+          <div><label class="form-label">Garbage</label><input type="number" min="0" step="0.01" id="rd-ch-garbage" class="cyber-input" /></div>
+          <div><label class="form-label">Water consumption bill</label><input type="number" min="0" step="0.01" id="rd-ch-water" class="cyber-input" /></div>
+          <div><label class="form-label">Penalties</label><input type="number" min="0" step="0.01" id="rd-ch-penalty" class="cyber-input" /></div>
+          <div><label class="form-label">Agreement fee</label><input type="number" min="0" step="0.01" id="rd-ch-agreement" class="cyber-input" /></div>
+          <div><label class="form-label">Recurring water charge (flat)</label><input type="number" min="0" step="0.01" id="rd-ch-flatwater" class="cyber-input" /></div>
+          <div><label class="form-label">Recurring water charge — paid</label><input type="number" min="0" step="0.01" id="rd-ch-flatwater-paid" class="cyber-input" /></div>
+          <div><label class="form-label">B/F arrears (opening)</label><input type="number" min="0" step="0.01" id="rd-of-arrears" class="cyber-input" /></div>
+          <div><label class="form-label">B/F advance (opening)</label><input type="number" min="0" step="0.01" id="rd-of-advance" class="cyber-input" /></div>
+          <div><label class="form-label">Advance covered to</label><input type="date" id="rd-of-advance-until" class="cyber-input" /></div>
+          <div><label class="form-label">Credit balance</label><input type="number" min="0" step="0.01" id="rd-of-credit" class="cyber-input" /></div>
+          <div><label class="form-label">Live advance balance</label><input type="number" min="0" step="0.01" id="rd-of-advbal" class="cyber-input" /></div>
+        </div>
+        <p class="text-[11px] text-slate-500 mt-2">Water consumption comes from the recorded water invoice when one exists. Set the recurring flat water fields to 0 when that money was actually a refundable water deposit.</p>
+      </div>
+
+      <!-- Per-receipt allocation editor -->
+      <div class="glass-panel p-4">
+        <div class="flex flex-wrap items-center justify-between gap-3 mb-1">
+          <h3 class="font-orbitron text-lg text-white">5 · Payment allocation</h3>
+          <span id="rd-receipts-total" class="text-xs font-mono text-slate-400"></span>
+        </div>
+        <p class="text-xs text-slate-400 mb-3">Allocate every receipt across the categories below. Original receipt numbers, dates, amounts and M-Pesa / bank references are locked and never changed.</p>
+        <div class="overflow-x-auto">
+          <table class="cyber-table text-xs">
+            <thead>
+              <tr>
+                <th>Receipt</th><th>Date</th><th>Ref</th><th class="text-right">Amount</th>
+                <th class="text-right">Rent</th><th class="text-right">Security dep.</th><th class="text-right">Water dep.</th>
+                <th class="text-right">Garbage</th><th class="text-right">Water</th><th class="text-right">Penalty</th>
+                <th class="text-right">Arrears</th><th class="text-right">Agreement</th><th class="text-right">Advance / overpay</th>
+                <th class="text-right">Unallocated</th>
+              </tr>
+            </thead>
+            <tbody id="rd-alloc-tbody"></tbody>
+            <tfoot id="rd-alloc-tfoot"></tfoot>
+          </table>
+        </div>
+      </div>
+
+      <!-- Consolidated allocation -->
+      <div class="glass-panel p-4">
+        <h3 class="font-orbitron text-lg text-white mb-3">6 · Consolidated allocation</h3>
+        <div class="grid grid-cols-2 md:grid-cols-4 gap-2" id="rd-consolidated"></div>
+        <div id="rd-balance-check" class="text-xs font-mono mt-3"></div>
+      </div>
+
+      <!-- Preview + approval -->
+      <div class="glass-panel p-4">
+        <h3 class="font-orbitron text-lg text-white mb-3">7 · Correction preview & approval</h3>
+        <div class="overflow-x-auto">
+          <table class="cyber-table text-xs">
+            <thead><tr><th>Field</th><th class="text-right">Original report</th><th class="text-right">Corrected report</th><th>Change</th></tr></thead>
+            <tbody id="rd-compare-tbody"></tbody>
+          </table>
+        </div>
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-3 mt-4">
+          <div>
+            <label class="form-label">Management explanation</label>
+            <textarea id="rd-explanation" rows="5" class="cyber-input" placeholder="Explain what was reconciled, against which receipts, and why the original figures were incorrect."></textarea>
+          </div>
+          <div>
+            <div class="form-label">Management verification checklist</div>
+            <div id="rd-checklist" class="space-y-1 text-xs font-mono"></div>
+          </div>
+        </div>
+        <div class="flex flex-wrap gap-2 mt-3 items-center">
+          <button type="button" id="rd-preview-btn" class="qc-btn text-xs">1 · Preview Corrections</button>
+          <button type="button" id="rd-approve-btn" class="qc-btn text-xs" disabled>2 · Management Approval</button>
+          <button type="button" id="rd-save-btn" class="qc-btn qc-btn-primary text-xs" disabled>3 · Final Approval & Save</button>
+          <span id="rd-hint" class="text-xs font-mono text-slate-400">Nothing is written until Final Approval & Save.</span>
+        </div>
+        <div id="rd-flags" class="text-xs font-mono text-amber-300 mt-3 space-y-1"></div>
+      </div>
+
+      <!-- Existing signed-counter correction (preserved) -->
+      <div class="glass-panel p-4">
+        <div class="flex flex-wrap items-center justify-between gap-3 mb-3">
+          <h3 class="font-orbitron text-lg text-white">Signed counters <span class="text-xs font-mono text-slate-400">(existing correction path)</span></h3>
+          <button type="button" id="rd-refresh" class="qc-btn text-xs">Refresh</button>
+        </div>
         <div id="rd-counters" class="grid grid-cols-2 md:grid-cols-4 gap-2"></div>
       </div>
 
@@ -4810,16 +4938,16 @@
           <div><label class="form-label">Verification note (required when flags appear)</label><textarea id="rd-verification" rows="2" class="cyber-input" placeholder="Receipt / bank statement / audit reference checked"></textarea></div>
         </div>
         <div class="flex flex-wrap gap-2 mt-3 items-center">
-          <button type="button" id="rd-preview-btn" class="qc-btn text-xs">Preview correction</button>
+          <button type="button" id="rd-legacy-preview-btn" class="qc-btn text-xs">Preview correction</button>
           <button type="button" id="rd-apply-btn" class="qc-btn qc-btn-primary text-xs hidden">Apply signed correction</button>
-          <span id="rd-hint" class="text-xs font-mono text-slate-400">Nothing is written until you explicitly apply.</span>
+          <span id="rd-legacy-hint" class="text-xs font-mono text-slate-400">Nothing is written until you explicitly apply.</span>
         </div>
       </div>
 
       <div id="rd-preview-box" class="glass-panel p-4 hidden">
         <h3 class="font-orbitron text-lg text-white mb-3">Preview — no changes written</h3>
         <div id="rd-diff" class="grid grid-cols-2 md:grid-cols-4 gap-2 text-sm font-mono"></div>
-        <div id="rd-flags" class="text-xs font-mono text-amber-300 mt-3 space-y-1"></div>
+        <div id="rd-legacy-flags" class="text-xs font-mono text-amber-300 mt-3 space-y-1"></div>
       </div>
 
       <div class="glass-panel p-4">

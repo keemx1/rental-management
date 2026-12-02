@@ -140,20 +140,29 @@ async function bootstrap() {
     console.error('[WhatsApp Cloud API]', err?.message || err);
   });
 
-  // Initialize WhatsApp module (QR-linked provider)
-  try {
-    const { applyWhatsAppSchema } = require('./whatsapp/schema');
-    await applyWhatsAppSchema();
-    const sessionManager = require('./whatsapp/session-manager');
-    const { startWorker } = require('./whatsapp/message-queue');
-    const { handleIncomingMessage } = require('./whatsapp/twoWay');
-    sessionManager.on('message', (msg) => {
-      handleIncomingMessage(msg).catch(err => console.error('[WhatsApp TwoWay]', err.message));
-    });
-    await sessionManager.connect();
-    startWorker();
-  } catch (err) {
-    console.error('[WhatsApp Module]', err?.message || err);
+  // Initialize WhatsApp module (QR-linked provider).
+  // SKIP_WHATSAPP_CONNECT=1 serves the HTTP/DB surface WITHOUT claiming the
+  // WhatsApp session and WITHOUT starting the queue worker. Only ONE running
+  // server may hold the session at a time — a second one gets the pair kicked
+  // with 440 connectionReplaced (see docs/DEPLOY_COOLIFY.md). Tests and any
+  // non-live machine must set this flag.
+  if (String(process.env.SKIP_WHATSAPP_CONNECT || '') === '1') {
+    console.log('[WhatsApp Module] skipped (SKIP_WHATSAPP_CONNECT=1) — live session left untouched.');
+  } else {
+    try {
+      const { applyWhatsAppSchema } = require('./whatsapp/schema');
+      await applyWhatsAppSchema();
+      const sessionManager = require('./whatsapp/session-manager');
+      const { startWorker } = require('./whatsapp/message-queue');
+      const { handleIncomingMessage } = require('./whatsapp/twoWay');
+      sessionManager.on('message', (msg) => {
+        handleIncomingMessage(msg).catch(err => console.error('[WhatsApp TwoWay]', err.message));
+      });
+      await sessionManager.connect();
+      startWorker();
+    } catch (err) {
+      console.error('[WhatsApp Module]', err?.message || err);
+    }
   }
 
   try {
