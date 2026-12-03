@@ -97,7 +97,7 @@ const PROPOSAL = {
 };
 const CHECKLIST = {
   no_extra_payments: true, no_wrong_water_charge: true,
-  preview_reviewed: true, explanation_recorded: true,
+  preview_reviewed: true,
 };
 const EXPLANATION = 'BH23 November 2026 reconciled against the three original payment receipts totalling KES 33,200.';
 
@@ -227,8 +227,10 @@ const EXPLANATION = 'BH23 November 2026 reconciled against the three original pa
       '3g. the KES 800 water invoice is flagged as a separate unsettled invoice', flagCodes);
     check(flagCodes.includes('deposit_satisfied_rule'),
       '3h. the evidence rule that clears the balance is disclosed', flagCodes);
-    check((pv.checklist || []).some((i) => i.id === 'explanation_recorded' && i.auto === false),
-      '3i. management attestation checklist present', (pv.checklist || []).map((i) => i.id));
+    const manualIds = (pv.checklist || []).filter((i) => !i.auto).map((i) => i.id);
+    check(manualIds.includes('no_extra_payments') && manualIds.includes('no_wrong_water_charge')
+      && manualIds.includes('preview_reviewed') && !manualIds.includes('explanation_recorded'),
+      '3i. essential management verification checkboxes present, no redundant explanation box', manualIds);
 
     const afterPreviewPayments = (await query(`SELECT id, receipt_number, amount, payment_date::text AS d, mpesa_reference, allocation_breakdown FROM payments WHERE tenant_code = $1 ORDER BY id`, [CODE])).rows;
     const afterPreviewAudit = Number((await query(`SELECT COUNT(*)::int AS n FROM audit_log WHERE entity_id = $1`, [CODE])).rows[0].n);
@@ -249,10 +251,13 @@ const EXPLANATION = 'BH23 November 2026 reconciled against the three original pa
       month: MONTH, ...proposal, reason: 'correct water charge to signed invoice 9', explanation: EXPLANATION,
       checklist: CHECKLIST, confirmed: true,
     })).status === 400, '4c. reserved system reason text is rejected');
-    check((await call('POST', `/units/${CODE}/save`, {
+    const noExpl = await call('POST', `/units/${CODE}/save`, {
       month: MONTH, ...proposal, reason: 'reconcile BH23 november receipts', explanation: 'too short',
-      checklist: CHECKLIST, confirmed: true,
-    })).status === 400, '4d. missing management explanation is rejected');
+      checklist: CHECKLIST, confirmed: false,
+    });
+    check(noExpl.status === 400 && /confirmed/i.test(noExpl.json.error || '')
+      && !/explanation/i.test(noExpl.json.error || ''),
+      '4d. no separate management explanation required (validation passes the explanation stage)', noExpl.json);
     const noTick = await call('POST', `/units/${CODE}/save`, {
       month: MONTH, ...proposal, reason: 'reconcile BH23 november receipts', explanation: EXPLANATION,
       checklist: { preview_reviewed: true }, confirmed: true,

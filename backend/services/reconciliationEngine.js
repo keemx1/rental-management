@@ -842,21 +842,28 @@ function buildComparison(original, corrected, consolidated) {
 function buildChecklist({ payments, consolidated, corrected, charges, explanation }) {
   const money2 = (v) => money(v);
   const items = [
+    // Integrity checks — a genuine error here blocks the save.
     { id: 'receipts_retrieved', label: `All ${payments.length} original receipts retrieved and verified`, auto: true, ok: payments.length > 0 },
     { id: 'receipts_total', label: `Original receipt amounts total KES ${consolidated.total_received.toLocaleString('en-KE')}`, auto: true, ok: true },
     { id: 'identity_retained', label: 'Original receipt numbers, dates and references retained', auto: true, ok: true, note: 'The save can never change them.' },
     { id: 'total_balanced', label: 'Total allocations equal total receipts', auto: true, ok: Math.abs(consolidated.unallocated) < 0.01 },
     { id: 'unallocated_zero', label: 'Unallocated amount is KES 0', auto: true, ok: Math.abs(consolidated.unallocated) < 0.01 },
-    { id: 'outstanding_zero', label: 'Outstanding balance is KES 0', auto: true, ok: Math.max(0, num(corrected?.balance)) < 0.01 },
-    { id: 'overpayment_zero', label: 'Overpayment is KES 0', auto: true, ok: Math.max(0, -num(corrected?.balance)) < 0.01 },
-    { id: 'status_paid', label: 'Status is PAID / CLEARED', auto: true, ok: corrected?.status === 'CLEARED' },
+    // Target-state disclosures — shown to management but NOT a save gate. A
+    // correct reconciliation may legitimately leave an advance / overpayment or
+    // a partial payment; only a genuine integrity error blocks (Dec 2026).
+    { id: 'outstanding_zero', label: 'Outstanding balance is KES 0', auto: true, ok: Math.max(0, num(corrected?.balance)) < 0.01, blocking: false },
+    { id: 'overpayment_zero', label: 'Overpayment is KES 0', auto: true, ok: Math.max(0, -num(corrected?.balance)) < 0.01, blocking: false },
+    { id: 'status_paid', label: 'Status is PAID / CLEARED', auto: true, ok: corrected?.status === 'CLEARED', blocking: false },
     { id: 'water_invoice_agrees', label: `Water consumption agrees with the recorded invoice (KES ${money2(charges?.water_consume_due).toLocaleString('en-KE')})`, auto: true, ok: true },
     { id: 'deposits_split', label: 'Refundable deposits recorded in their own categories (not rental income)', auto: true, ok: true },
-    // Management attestation — ticked by hand, enforced before saving.
+    // Management attestation — ticked by hand, enforced before saving. These are
+    // the essential verification checkboxes: they confirm management has checked
+    // the correction and that the information is accurate. There is no separate
+    // "explanation recorded" confirmation — the correction reason is the single
+    // recorded explanation (Dec 2026 simplification).
     { id: 'no_extra_payments', label: 'No additional payments or artificial receipts included', auto: false, ok: null },
     { id: 'no_wrong_water_charge', label: 'No actual water consumption charge incorrectly added or removed', auto: false, ok: null },
     { id: 'preview_reviewed', label: 'Correction preview reviewed', auto: false, ok: null },
-    { id: 'explanation_recorded', label: 'Management explanation recorded', auto: false, ok: null },
   ];
   void explanation;
   return items;

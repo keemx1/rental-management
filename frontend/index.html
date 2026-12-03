@@ -5007,14 +5007,9 @@
             <div id="rd-checklist" class="space-y-1 text-xs font-mono"></div>
           </div>
         </div>
-        <div class="mt-3">
-          <label class="form-label">Verification note (required when flags appear)</label>
-          <textarea id="rd-verification" rows="2" class="cyber-input" placeholder="Receipt / bank statement / audit reference checked"></textarea>
-        </div>
-
         <div class="flex flex-wrap gap-2 mt-3 items-center">
-          <button type="button" id="rd-preview-btn" class="qc-btn text-xs">1 · Preview corrections</button>
-          <button type="button" id="rd-save-btn" class="qc-btn qc-btn-primary text-xs" disabled>2 · Approve &amp; Save</button>
+          <button type="button" id="rd-preview-btn" class="qc-btn text-xs">Check — preview the proposed allocation</button>
+          <button type="button" id="rd-save-btn" class="qc-btn qc-btn-primary text-xs" disabled>Approve &amp; Save</button>
           <button type="button" id="rd-reopen-btn" class="qc-btn text-xs hidden">Edit / Reopen this reconciliation</button>
           <span id="rd-hint" class="text-xs font-mono text-slate-400">Nothing is written until Approve &amp; Save.</span>
         </div>
@@ -5040,39 +5035,10 @@
       <!-- Existing signed-counter correction (preserved) -->
       <div class="glass-panel p-4">
         <div class="flex flex-wrap items-center justify-between gap-3 mb-3">
-          <h3 class="font-orbitron text-lg text-white">Signed counters <span class="text-xs font-mono text-slate-400">(existing correction path)</span></h3>
+          <h3 class="font-orbitron text-lg text-white">Current account counters</h3>
           <button type="button" id="rd-refresh" class="qc-btn text-xs">Refresh</button>
         </div>
         <div id="rd-counters" class="grid grid-cols-2 md:grid-cols-4 gap-2"></div>
-      </div>
-
-      <div class="glass-panel p-4">
-        <h3 class="font-orbitron text-lg text-white mb-3">Proposed correction</h3>
-        <div class="grid grid-cols-2 md:grid-cols-4 gap-3">
-          <div><label class="form-label">Brought-forward arrears</label><input type="number" min="0" step="0.01" id="rd-arrears" class="cyber-input" /></div>
-          <div><label class="form-label">Rent paid this cycle</label><input type="number" min="0" step="0.01" id="rd-rent-paid" class="cyber-input" /></div>
-          <div><label class="form-label">Advance balance</label><input type="number" min="0" step="0.01" id="rd-advance" class="cyber-input" /></div>
-          <div><label class="form-label">Advance covered to</label><input type="date" id="rd-advance-until" class="cyber-input" /></div>
-          <div><label class="form-label">Credit balance</label><input type="number" min="0" step="0.01" id="rd-credit" class="cyber-input" /></div>
-          <div><label class="form-label">Garbage paid</label><input type="number" min="0" step="0.01" id="rd-garbage-paid" class="cyber-input" /></div>
-          <div><label class="form-label">Water paid</label><input type="number" min="0" step="0.01" id="rd-water-paid" class="cyber-input" /></div>
-          <div><label class="form-label">Status</label><select id="rd-status" class="cyber-input"><option>Active</option><option>Paid</option><option>Partially Paid</option><option>Overdue</option><option>Vacant</option></select></div>
-        </div>
-        <div class="grid grid-cols-1 md:grid-cols-2 gap-3 mt-3">
-          <div><label class="form-label">Reason for correction (required)</label><textarea id="rd-legacy-reason" rows="2" class="cyber-input" placeholder="What records support this correction?"></textarea></div>
-          <div><label class="form-label">Verification note (required when flags appear)</label><textarea id="rd-legacy-verification" rows="2" class="cyber-input" placeholder="Receipt / bank statement / audit reference checked"></textarea></div>
-        </div>
-        <div class="flex flex-wrap gap-2 mt-3 items-center">
-          <button type="button" id="rd-legacy-preview-btn" class="qc-btn text-xs">Preview correction</button>
-          <button type="button" id="rd-apply-btn" class="qc-btn qc-btn-primary text-xs hidden">Apply signed correction</button>
-          <span id="rd-legacy-hint" class="text-xs font-mono text-slate-400">Nothing is written until you explicitly apply.</span>
-        </div>
-      </div>
-
-      <div id="rd-preview-box" class="glass-panel p-4 hidden">
-        <h3 class="font-orbitron text-lg text-white mb-3">Preview — no changes written</h3>
-        <div id="rd-diff" class="grid grid-cols-2 md:grid-cols-4 gap-2 text-sm font-mono"></div>
-        <div id="rd-legacy-flags" class="text-xs font-mono text-amber-300 mt-3 space-y-1"></div>
       </div>
 
       <div class="glass-panel p-4">

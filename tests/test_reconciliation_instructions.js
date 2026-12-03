@@ -187,7 +187,7 @@ const INSTRUCTION = 'The system has incorrectly recorded an overpayment of KES 1
     };
     const CHECKLIST = {
       no_extra_payments: true, no_wrong_water_charge: true,
-      preview_reviewed: true, explanation_recorded: true,
+      preview_reviewed: true,
     };
 
     const pv = await call('POST', `/units/${CODE}/preview`, { month: MONTH, ...proposal, explanation: INSTRUCTION });

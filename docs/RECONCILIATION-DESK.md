@@ -8,10 +8,10 @@ of the Enhanced Monthly Report.
 ## End-to-end workflow
 
 **SELECT FINALIZED MONTH → SELECT PROPERTY → ENTER UNIT → RETRIEVE ORIGINAL
-RECORDS → VERIFY → EDIT WHERE NECESSARY → CORRECT ALLOCATIONS → PREVIEW →
-MANAGEMENT APPROVAL → SAVE UNIT → BACK TO THE PROPERTY DASHBOARD → NEXT UNIT →
-CONFIRM CORRECT UNITS → CLOSE PROPERTY → NEXT PROPERTY → MONTHLY REVIEW →
-FINAL APPROVAL → REPORTS REGENERATED.**
+RECORDS → VERIFY → EDIT WHERE NECESSARY → PASTE INSTRUCTIONS → READ & PROPOSE
+ALLOCATION → CHECK → APPROVE & SAVE UNIT → BACK TO THE PROPERTY DASHBOARD →
+NEXT UNIT → CONFIRM CORRECT UNITS → CLOSE PROPERTY → NEXT PROPERTY → MONTHLY
+REVIEW → FINAL APPROVAL → REPORTS REGENERATED.**
 
 1. **Scope** — reporting month (only closed / finalized months are offered) and
    property. The selection is kept for the whole session (survives leaving the
@@ -38,15 +38,23 @@ FINAL APPROVAL → REPORTS REGENERATED.**
 7. **Correction preview** — original vs corrected side by side, computed by the
    **real report builder** with the proposed values, so the preview and the
    saved report cannot disagree. Flags disclose anything management must decide.
-8. **Management verification checklist** — automatic checks plus hand-ticked
-   attestations. Every item must pass/tick before saving.
-9. **Final Approval & Save** — needs `confirmed`, a reason (10+ chars), a
-   management explanation (20+ chars) and the ticked checklist. It writes, in
-   ONE transaction: the corrected allocations, the tenant ledgers, and audited
-   `reconciliation_allocation` + `reconciliation_correction` rows (full
-   before/after of every receipt, previous counters, explanation, fingerprint).
-   Each unit is saved independently; the module then returns to the same
-   property's dashboard with the month and property retained.
+8. **Management verification checklist** — automatic checks plus the three
+   essential hand-ticked attestations (no extra payments / artificial receipts,
+   no water charge wrongly added or removed, correction preview reviewed). The
+   **integrity** checks must pass (all receipts retrieved, allocations equal
+   receipts, nothing left unallocated) and the attestations must be ticked before
+   saving. The **target-state** figures (outstanding 0 / overpayment 0 / status
+   CLEARED) are disclosed but never refuse a correct allocation that legitimately
+   leaves an advance or a partial payment. There is no separate "explanation
+   recorded" box and no verification note.
+9. **Approve & Save** — needs `confirmed`, one short correction reason (10+ chars)
+   and the ticked checklist. Nothing else is typed and no second signing or extra
+   screen is required. It writes, in ONE transaction and fully automatically: the
+   corrected per-receipt allocations (payment history), the tenant counters
+   (account + rent / advance / arrears / deposit balances), and audited
+   `reconciliation_allocation` + `reconciliation_correction` rows. Each unit is
+   saved independently; the module then returns to the same property's dashboard
+   with the month and property retained.
 10. **CONFIRM RECORDS CORRECT — NO CHANGES REQUIRED** — for units whose records
     are already right. It is an attestation: no payment, receipt, allocation or
     financial record is created or changed. It is tracked **separately** from
@@ -151,20 +159,44 @@ drift silently:
   `reconciliation_month_reopened` — an explicit, audited act. Reopening voids the
   month's approval until it is approved again.
 
-## Streamlined approval
+## Streamlined approval (Dec 2026 simplification)
 
-Management types **one** short correction reason. The reconciliation instructions
-themselves are recorded as the full management explanation, so nothing is typed
-twice. The separate "Management Approval" step was removed — it was a client-side
-gate that added a click without adding a control; the server re-validates
-everything regardless. The flow is now **Preview → review → Approve & Save**, with
-a single confirmation at the point of writing.
+The correction process is deliberately short:
 
-The verification checklist and the verification note (required only when flags
-appear) are unchanged.
+**READ INSTRUCTIONS → PROPOSE ALLOCATION → CHECK → APPROVE & SAVE.**
 
-Per-tenant isolation (requirement 8): opening a unit **clears** the instruction,
-reason and verification fields. Nothing is carried over from the previous unit.
+1. Paste the management instructions and click **Read instructions & propose
+   allocation** — the interpreter fills the allocation and the proposed figures.
+2. Management checks the proposed figures and allocation (the preview).
+3. Click **Approve & Save** — everything downstream is applied automatically.
+
+Management types **one** short correction reason and ticks the verification
+checkboxes. There is no separate management explanation (the correction reason is
+the single recorded explanation; the instructions are kept as audit context), no
+verification note, no second signed correction, and no extra correction screen.
+
+Every approved correction permanently captures exactly three approval records —
+the **correcting user**, the **date & time**, and the **correction reason** —
+alongside the full original & corrected figures. The instructions and the ticked
+checklist are stored as context when present, but are never a required extra step.
+
+After **Approve & Save** the system automatically: saves the approved allocation,
+updates the tenant's authoritative account and Payment History, updates the rent /
+advance / arrears / deposit balances and every Enhanced Monthly Report sheet,
+re-runs the reconciliation validation, records the complete before/after audit
+history, and shows a success confirmation. No additional manual application is
+needed; a genuine validation error names the exact error and blocks the save.
+
+**Open Case is always available** — including for approved and closed cases. A
+case can be reopened, its history reviewed, and another correction previewed and
+approved. Every new correction writes a separate audit entry; previous approved
+corrections are never deleted or overwritten.
+
+The old parallel "signed-counter correction" (`/tenants/:code/correct` and its
+patch what-if preview) was **removed** so Approve & Save is the single correction
+write path. The read-only Open Case preview (current counters + audit history) is
+unchanged. Per-tenant isolation is unchanged: opening a unit clears the
+instruction and reason fields.
 
 ## Guarantees
 
@@ -183,6 +215,11 @@ reason and verification fields. Nothing is carried over from the previous unit.
   property dashboard and monthly totals only include that property's units.
 - **Never silently complete** — unchecked units stay visible in the closure
   summary and block a complete closure.
+- **Validation gates only genuine errors** — an unallocated amount, an imbalanced
+  allocation or an error-level flag blocks the save and names the exact problem;
+  the target-state figures (outstanding 0 / overpayment 0 / status CLEARED) are
+  disclosed but never refuse a correct allocation that legitimately leaves an
+  advance, overpayment or partial payment (Dec 2026 simplification).
 
 ## Refundable water deposit
 

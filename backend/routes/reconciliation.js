@@ -3,10 +3,15 @@
 /**
  * Management-only reconciliation desk — /api/reconciliation.
  *
- * Every write is a SIGNED correction: it changes only whitelisted tenant
- * counters and records a `reconciliation_correction` audit row. That audit row
- * deliberately makes the signed counters authoritative for the matching rent
- * cycle (see store.js managementReconciled / authoritativeCountersApply).
+ * There is exactly ONE correction write path: the Reconciliation Desk's
+ * POST /units/:code/save (Final Approval & Save). It rewrites the per-receipt
+ * allocation, updates the tenant counters, and records audited
+ * `reconciliation_allocation` + `reconciliation_correction` rows (full
+ * before/after). Those audit rows make the corrected counters authoritative for
+ * the matching rent cycle (see store.js managementReconciled /
+ * authoritativeCountersApply). The old parallel "signed-counter correction"
+ * (/tenants/:code/correct) was removed in the Dec 2026 simplification so
+ * Approve & Save is the only write path.
  *
  * Previews are arithmetic only — nothing is written, no document is generated,
  * no message is sent. Tenants have no write path here: the whole router is
@@ -286,18 +291,11 @@ router.get('/tenants/:code/preview', async (req, res) => {
   }
 });
 
-// ── what-if preview: no writes, no messages, no documents ───────────────────
-router.post('/tenants/:code/preview', async (req, res) => {
-  try {
-    const tenant = await loadTenant(req.params.code);
-    if (!tenant) return res.status(404).json({ error: 'Tenant not found' });
-    const { patch, reason, verification_note } = req.body || {};
-    return await sendPreview(res, tenant, patch, reason, verification_note);
-  } catch (err) {
-    console.error('[reconciliation] preview failed:', err);
-    res.status(500).json({ error: 'Preview failed: ' + err.message });
-  }
-});
+// ── what-if preview route removed (Dec 2026 simplification) ─────────────────
+// The parallel "signed-counter correction" preview is gone. The only correction
+// write path is the Reconciliation Desk: POST /units/:code/save. The read-only
+// GET /tenants/:code/preview above still supplies current counters + audit
+// history to the Open Case view.
 
 // ── correction history (read-only) ──────────────────────────────────────────
 router.get('/tenants/:code/audit', async (req, res) => {
@@ -309,88 +307,10 @@ router.get('/tenants/:code/audit', async (req, res) => {
   }
 });
 
-// ── signed correction (the ONLY write path) ─────────────────────────────────
-router.post('/tenants/:code/correct', async (req, res) => {
-  try {
-    const tenant = await loadTenant(req.params.code);
-    if (!tenant) return res.status(404).json({ error: 'Tenant not found' });
-    const { patch, reason, verification_note, confirmed } = req.body || {};
-
-    const errors = validatePatch(patch);
-    if (errors.length) return res.status(400).json({ error: errors.join('; '), errors });
-    const trimmedReason = String(reason || '').trim();
-    if (trimmedReason.length < 10) return res.status(400).json({ error: 'A reason of at least 10 characters is required' });
-    if (confirmed !== true) return res.status(400).json({ error: 'confirmed:true is required before a signed correction' });
-
-    const before = Object.fromEntries(Object.keys(patch).map((k) => [k,
-      k === 'advance_rent_until' ? day(tenant[k]) : (k === 'status' ? tenant[k] : money(tenant[k]))]));
-    const changed = Object.fromEntries(Object.entries(patch).filter(([k, v]) => before[k] !==
-      (k === 'advance_rent_until' ? day(v) : v)));
-    if (!Object.keys(changed).length) return res.status(400).json({ error: 'No counter would change — nothing to correct' });
-
-    const flags = await verificationFlags(tenant, changed);
-    if (flags.length && !String(verification_note || '').trim()) {
-      return res.status(422).json({
-        error: 'This correction has verification flags. Record verification_note referencing the supporting records.',
-        flags,
-      });
-    }
-
-    const changes = await sendPreviewInternal(tenant, changed, trimmedReason, verification_note, flags);
-    await store.updateTenant(tenant.tenant_code, changed);
-    const audit = await store.logAudit({
-      actor: req.user?.username || 'system',
-      action: 'reconciliation_correction',
-      entityType: 'tenant',
-      entityId: tenant.tenant_code,
-      details: {
-        tenant_code: tenant.tenant_code,
-        date: new Date().toISOString().slice(0, 10),
-        reason: trimmedReason,
-        verification_note: String(verification_note || '').trim() || null,
-        flags,
-        period: cycleOf(tenant),
-        previous_value: before,
-        corrected_value: changed,
-        preview: changes,
-      },
-    });
-
-    const period = cycleOf(tenant);
-    const [invoice, statement, history] = await Promise.all([
-      store.getRentInvoiceData(tenant.tenant_code, period),
-      store.getTenantStatement(tenant.tenant_code, period),
-      correctionHistory(tenant.tenant_code),
-    ]);
-    res.json({
-      ok: true,
-      tenant_code: tenant.tenant_code,
-      period,
-      corrected_value: changed,
-      invoice: {
-        closing_balance: money(invoice.closing_balance),
-        overpayment: money(invoice.overpayment),
-        payments_received: money(invoice.payments_received),
-      },
-      statement: { outstanding_balance: money(statement.summary?.outstanding_balance) },
-      flags,
-      audit_history: history,
-      audit_id: audit?.id || null,
-    });
-  } catch (err) {
-    res.status(500).json({ error: 'Correction failed: ' + err.message });
-  }
-});
-
-async function sendPreviewInternal(tenant, patch, reason, verificationNote, flags) {
-  const surfaces = await previewSurfaces(tenant, patch);
-  return {
-    reason,
-    verification_note: verificationNote || null,
-    flags,
-    after: surfaces,
-  };
-}
+// ── signed correction route removed (Dec 2026 simplification) ───────────────
+// The parallel "signed-counter correction" write path is gone so Approve & Save
+// (POST /units/:code/save) is the single, fully-automated correction write path.
+// This removes the "second signed correction" and the extra correction screen.
 
 // ══ ADVANCED RECONCILIATION — property + month + per-receipt allocation ══════
 // Workflow: scope → case → preview → management approval → Final Approval &
@@ -489,19 +409,12 @@ router.post('/units/:code/save', async (req, res) => {
     if (!tenant) return res.status(404).json({ error: 'Tenant not found' });
 
     const reason = String(body.reason || '').trim();
-    const verificationNote = String(body.verification_note || '').trim();
-    // Requirement 5 / 9: management never repeats themselves. The reconciliation
-    // instructions ARE the explanation (the UI sends them here), so the reason is
-    // the only thing typed separately. An explanation is still required — it just
-    // may come from the instructions or from the reason itself.
-    const explanationInput = String(body.explanation || '').trim();
-    const explanation = explanationInput || reason;
+    // Dec 2026 simplification: management never repeats themselves. The correction
+    // reason is the single required recorded explanation. The reconciliation
+    // instructions are kept as audit context when supplied, but no separate
+    // "management explanation" is required or length-gated.
+    const explanation = String(body.explanation || '').trim() || reason;
     if (reason.length < 10) return res.status(400).json({ error: 'A reason of at least 10 characters is required' });
-    if (explanation.length < 20) {
-      return res.status(400).json({
-        error: 'A management explanation of at least 20 characters is required before saving. Write the reconciliation instructions — they are recorded as the explanation.',
-      });
-    }
     for (const pat of engine.RESERVED_REASON_PATTERNS) {
       if (pat.test(reason)) {
         return res.status(400).json({
@@ -538,12 +451,17 @@ router.post('/units/:code/save', async (req, res) => {
     if (errors.length) {
       return res.status(422).json({ error: errors.map((f) => f.message).join('; '), flags: preview.flags });
     }
-    // Management attestation: every checklist box must be ticked.
+    // Management attestation: every checklist box must be ticked. Of the
+    // automatic checks, only the integrity ones block — a target-state item
+    // (overpayment 0 / status CLEARED / outstanding 0) is disclosed but never
+    // refuses a correct allocation that legitimately leaves an advance or a
+    // partial payment (Dec 2026 simplification).
     const checklistInput = body.checklist || {};
     const unticked = (preview.checklist || [])
       .filter((item) => !item.auto && checklistInput[item.id] !== true)
       .map((item) => item.label);
-    const autoFailed = (preview.checklist || []).filter((item) => item.auto && item.ok !== true).map((item) => item.label);
+    const autoFailed = (preview.checklist || [])
+      .filter((item) => item.auto && item.blocking !== false && item.ok !== true).map((item) => item.label);
     if (autoFailed.length) {
       return res.status(422).json({ error: 'Automatic checks failed: ' + autoFailed.join('; '), flags: preview.flags, checklist: preview.checklist });
     }
@@ -610,7 +528,6 @@ router.post('/units/:code/save', async (req, res) => {
       actor: req.user?.username || 'system',
       month,
       reason,
-      verificationNote,
       explanation,
       checklist: body.checklist || null,
       allocations,

@@ -446,14 +446,8 @@ export const api = {
   reconciliationPreview(code) {
     return request(`/reconciliation/tenants/${encodeURIComponent(code)}/preview`);
   },
-  reconciliationPreviewPatch(code, body) {
-    return request(`/reconciliation/tenants/${encodeURIComponent(code)}/preview`, { method: 'POST', body: JSON.stringify(body) });
-  },
   reconciliationAudit(code) {
     return request(`/reconciliation/tenants/${encodeURIComponent(code)}/audit`);
-  },
-  reconciliationCorrect(code, body) {
-    return request(`/reconciliation/tenants/${encodeURIComponent(code)}/correct`, { method: 'POST', body: JSON.stringify(body) });
   },
   // Advanced reconciliation desk (property + month + per-receipt allocation)
   reconMonths() {

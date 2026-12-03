@@ -5817,17 +5817,6 @@ let rdApproved = false;      // management approval step completed
 const rdNum = (id) => Number(document.getElementById(id)?.value || 0);
 const rdKsh = (n) => Number(n || 0).toLocaleString('en-KE', { maximumFractionDigits: 2 });
 
-const rdPatchFromForm = () => ({
-  arrears: Number(document.getElementById('rd-arrears')?.value || 0),
-  rent_paid_this_month: Number(document.getElementById('rd-rent-paid')?.value || 0),
-  advance_rent_balance: Number(document.getElementById('rd-advance')?.value || 0),
-  advance_rent_until: document.getElementById('rd-advance-until')?.value || null,
-  credit_balance: Number(document.getElementById('rd-credit')?.value || 0),
-  garbage_fee_paid: Number(document.getElementById('rd-garbage-paid')?.value || 0),
-  water_charge_paid: Number(document.getElementById('rd-water-paid')?.value || 0),
-  status: document.getElementById('rd-status')?.value || 'Active',
-});
-
 // ── A. advanced workflow ─────────────────────────────────────────────────────
 const RD_SCOPE_KEY = 'gehp-reconciliation-scope';
 let rdUnitsCache = null;   // last loaded property unit list (scope enforcement)
@@ -6480,7 +6469,7 @@ async function rdOpenCase(code) {
   rdResetApproval();
   // Requirement 8: every instruction, explanation and correction belongs to its
   // own tenant. Nothing is carried forward from the previous unit.
-  ['rd-instruction', 'rd-reason', 'rd-verification'].forEach((id) => {
+  ['rd-instruction', 'rd-reason'].forEach((id) => {
     const el = document.getElementById(id);
     if (el) el.value = '';
   });
@@ -6562,23 +6551,13 @@ async function rdOpenCase(code) {
       }
     }
 
-    // Legacy panel follows the same tenant for the signed-counter path.
+    // Current account counters (read-only context) + the correction audit history.
     const prev = await api.reconciliationPreview(code);
     rdPreview = null;
     const prevVals = prev.previous || {};
     const counters = document.getElementById('rd-counters');
     if (counters) counters.innerHTML = Object.entries(prevVals).map(([k, v]) =>
       `<div class="p-2 rounded border border-slate-700"><span class="text-slate-400 text-[10px] uppercase">${escapeHtml(k.replaceAll('_', ' '))}</span><br><b>${escapeHtml(String(v ?? '—'))}</b></div>`).join('');
-    rdSetVal('rd-arrears', prevVals.arrears ?? 0);
-    rdSetVal('rd-rent-paid', prevVals.rent_paid_this_month ?? 0);
-    rdSetVal('rd-advance', prevVals.advance_rent_balance ?? 0);
-    rdSetVal('rd-advance-until', prevVals.advance_rent_until || '');
-    rdSetVal('rd-credit', prevVals.credit_balance ?? 0);
-    rdSetVal('rd-garbage-paid', prevVals.garbage_fee_paid ?? 0);
-    rdSetVal('rd-water-paid', prevVals.water_charge_paid ?? 0);
-    rdSetVal('rd-status', prev.tenant.status || 'Active');
-    document.getElementById('rd-apply-btn')?.classList.add('hidden');
-    document.getElementById('rd-preview-box')?.classList.add('hidden');
     renderReconciliationAudit((prev.audit_history || []).concat(
       (caseData.reconciliation?.saves || []).map((s) => ({
         created_at: s.created_at, actor: s.actor,
@@ -6667,14 +6646,17 @@ async function rdInterpret() {
     }
     if (r.proposal) {
       rdApplyProposal(r.proposal);
-      parts.push(`<div class="text-emerald-300">✓ Proposed allocation applied to the table below — review it, adjust anything, then run Preview. `
-        + `Nothing has been saved.</div>`);
+      // Generate the proposed figures immediately so the flow is
+      // READ INSTRUCTIONS → PROPOSE ALLOCATION → CHECK → APPROVE & SAVE.
+      await rdRunPreview();
+      parts.push(`<div class="text-emerald-300">✓ Proposed allocation applied and previewed below — `
+        + `check the figures, then Approve & Save. Nothing has been saved.</div>`);
     } else {
       parts.push('<div class="text-amber-300">No allocation could be derived from these instructions.</div>');
     }
     if (box) box.innerHTML = parts.join('');
     if (hint) hint.textContent = r.proposal
-      ? 'Proposed allocation applied. Review it and run Preview — nothing is saved yet.'
+      ? 'Proposed allocation and preview shown. Check the figures, then Approve & Save — nothing is saved yet.'
       : 'Nothing to apply.';
     showToast(r.proposal ? 'Proposed allocation applied to the table below.' : 'Nothing to apply.', r.proposal ? 'success' : 'error');
   } catch (err) {
@@ -6760,16 +6742,14 @@ async function rdFinalSave() {
   if (!rdCase || !rdPreviewData) { showToast('Run the preview first.', 'error'); return; }
   const instruction = (document.getElementById('rd-instruction')?.value || '').trim();
   const reason = (document.getElementById('rd-reason')?.value || '').trim();
-  const verification = (document.getElementById('rd-verification')?.value || '').trim();
   if (reason.length < 10) {
     showToast('A correction reason of at least 10 characters is required (field "Correction reason").', 'error');
     return;
   }
+  // Dec 2026 simplification: no separate management explanation and no verification
+  // note. The correction reason is the single recorded explanation; the instructions
+  // are kept as audit context. The verification checkboxes are the only attestation.
   const explanation = instruction || reason;
-  if (explanation.length < 20) {
-    showToast('Write the reconciliation instructions (or a fuller correction reason) — at least 20 characters are recorded as the explanation.', 'error');
-    return;
-  }
   const checklist = {};
   document.querySelectorAll('#rd-checklist input[type="checkbox"]').forEach((b) => {
     if (b.checked) checklist[b.dataset.rdCheck] = true;
@@ -6786,7 +6766,6 @@ async function rdFinalSave() {
       charges: rdChargesFromForm(),
       opening: rdOpeningFromForm(),
       reason,
-      verification_note: verification || null,
       explanation,
       checklist,
       confirmed: true,
@@ -6815,9 +6794,7 @@ async function loadReconciliationDesk() {
     s.dataset.rdBound = '1';
     document.getElementById('rd-search-btn')?.addEventListener('click', searchReconciliationTenants);
     s.addEventListener('keydown', (e) => { if (e.key === 'Enter') searchReconciliationTenants(); });
-    document.getElementById('rd-refresh')?.addEventListener('click', () => rdTenantCode && openReconciliationTenant(rdTenantCode));
-    document.getElementById('rd-legacy-preview-btn')?.addEventListener('click', previewReconciliationCorrection);
-    document.getElementById('rd-apply-btn')?.addEventListener('click', applyReconciliationCorrection);
+    document.getElementById('rd-refresh')?.addEventListener('click', () => rdTenantCode && rdOpenCase(rdTenantCode));
     // Advanced workflow
     document.getElementById('rd-load-units')?.addEventListener('click', rdLoadUnits);
     document.getElementById('rd-units-refresh')?.addEventListener('click', rdLoadUnits);
@@ -6879,84 +6856,13 @@ async function searchReconciliationTenants() {
   } catch (err) { showToast(err.message || 'Search failed', 'error'); }
 }
 
-async function openReconciliationTenant(code) {
-  rdTenantCode = code;
-  rdPreview = null;
-  try {
-    const p = await api.reconciliationPreview(code);
-    document.getElementById('rd-work')?.classList.remove('hidden');
-    document.getElementById('rd-cycle').textContent = p.period || '';
-    document.getElementById('rd-tenant').textContent = `${p.tenant.tenant_code} — ${p.tenant.name || ''} · ${p.tenant.property_name || ''} ${p.tenant.unit_label || ''} · ${p.tenant.status || ''}`;
-    const prev = p.previous || {};
-    const counters = document.getElementById('rd-counters');
-    if (counters) counters.innerHTML = Object.entries(prev).map(([k, v]) =>
-      `<div class="p-2 rounded border border-slate-700"><span class="text-slate-400 text-[10px] uppercase">${escapeHtml(k.replaceAll('_', ' '))}</span><br><b>${escapeHtml(String(v ?? '—'))}</b></div>`).join('');
-    const setVal = (id, v) => { const el = document.getElementById(id); if (el) el.value = v ?? ''; };
-    setVal('rd-arrears', prev.arrears ?? 0);
-    setVal('rd-rent-paid', prev.rent_paid_this_month ?? 0);
-    setVal('rd-advance', prev.advance_rent_balance ?? 0);
-    setVal('rd-advance-until', prev.advance_rent_until || '');
-    setVal('rd-credit', prev.credit_balance ?? 0);
-    setVal('rd-garbage-paid', prev.garbage_fee_paid ?? 0);
-    setVal('rd-water-paid', prev.water_charge_paid ?? 0);
-    setVal('rd-status', p.tenant.status || 'Active');
-    document.getElementById('rd-apply-btn')?.classList.add('hidden');
-    document.getElementById('rd-preview-box')?.classList.add('hidden');
-    renderReconciliationAudit(p.audit_history || []);
-  } catch (err) { showToast(err.message || 'Preview failed', 'error'); }
-}
-
 function renderReconciliationAudit(rows) {
   const body = document.getElementById('rd-audit-tbody');
   if (!body) return;
   body.innerHTML = rows.length ? rows.map((r) => {
     const d = typeof r.details === 'string' ? JSON.parse(r.details) : (r.details || {});
     return `<tr><td>${escapeHtml(String(r.created_at || '').slice(0, 10))}</td><td>${escapeHtml(r.actor || '-')}</td><td>${escapeHtml(d.reason || '-')}</td><td>${escapeHtml(Object.keys(d.corrected_value || {}).join(', '))}</td></tr>`;
-  }).join('') : '<tr><td colspan="4" class="text-slate-400">No signed corrections recorded.</td></tr>';
-}
-
-async function previewReconciliationCorrection() {
-  if (!rdTenantCode) return;
-  rdPreview = null;
-  document.getElementById('rd-apply-btn')?.classList.add('hidden');
-  try {
-    const p = await api.reconciliationPreviewPatch(rdTenantCode, {
-      patch: rdPatchFromForm(),
-      reason: document.getElementById('rd-legacy-reason')?.value.trim() || null,
-      verification_note: document.getElementById('rd-legacy-verification')?.value.trim() || null,
-    });
-    rdPreview = p;
-    document.getElementById('rd-preview-box')?.classList.remove('hidden');
-    const fmt = (n) => Number(n || 0).toLocaleString('en-KE', { maximumFractionDigits: 0 });
-    const diff = document.getElementById('rd-diff');
-    if (diff) diff.innerHTML = `
-      <div class="p-2 rounded border border-slate-700">Closing before: <b>${fmt(p.before?.closing_balance)}</b></div>
-      <div class="p-2 rounded border border-emerald-700">Closing after: <b>${fmt(p.after?.closing_balance)}</b></div>
-      <div class="p-2 rounded border border-slate-700">Outstanding now: <b>${fmt(p.before?.current_outstanding)}</b></div>
-      <div class="p-2 rounded border border-slate-700">Overpayment after: <b>${fmt(p.after?.overpayment)}</b></div>`;
-    const flags = document.getElementById('rd-legacy-flags');
-    if (flags) flags.innerHTML = p.flags?.length
-      ? p.flags.map((f) => `<div>⚠ ${escapeHtml(f.message)}</div>`).join('')
-      : '<div class="text-emerald-300">No verification flags — figures agree with cycle receipts.</div>';
-    document.getElementById('rd-legacy-hint').textContent = p.requires_verification_note
-      ? 'Verification flags present — add a verification note before applying.'
-      : 'Preview only. Nothing has been written.';
-    document.getElementById('rd-apply-btn')?.classList.remove('hidden');
-  } catch (err) { showToast(err.message || 'Preview failed', 'error'); }
-}
-
-async function applyReconciliationCorrection() {
-  if (!rdTenantCode || !rdPreview) return;
-  const reason = document.getElementById('rd-legacy-reason')?.value.trim() || '';
-  const note = document.getElementById('rd-legacy-verification')?.value.trim() || '';
-  if (!confirm(`Sign this reconciliation correction for ${rdTenantCode}?\n\nThe amount, reason, verification note, your username and before/after values will be recorded permanently.\n\nNo tenant is notified and no message is sent.`)) return;
-  try {
-    const r = await api.reconciliationCorrect(rdTenantCode, {
-      patch: rdPatchFromForm(), reason, verification_note: note, confirmed: true,
-    });
-    showToast(`Correction recorded. Closing balance ${Number(r.invoice?.closing_balance || 0).toLocaleString('en-KE')}.`, 'success');
-    await openReconciliationTenant(rdTenantCode);
-  } catch (err) { showToast(err.message || 'Correction failed', 'error'); }
+  }).join('') : '<tr><td colspan="4" class="text-slate-400">No corrections recorded.</td></tr>';
 }
 
 // Wiring

@@ -184,7 +184,7 @@ async function cleanup() {
       reason: 'ZZRW-01 November reconciliation against the original receipts',
       verification_note: 'Checked the two receipts and their M-Pesa references.',
       explanation: 'ZZRW-01 November 2026 reconciled against two original receipts totalling KES 20,200.',
-      checklist: { no_extra_payments: true, no_wrong_water_charge: true, preview_reviewed: true, explanation_recorded: true },
+      checklist: { no_extra_payments: true, no_wrong_water_charge: true, preview_reviewed: true },
       confirmed: true,
     });
     check(save.status === 200 && save.json.ok, '4. one unit is corrected & saved on its own', save.json);
