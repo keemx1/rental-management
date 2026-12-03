@@ -490,10 +490,17 @@ router.post('/units/:code/save', async (req, res) => {
 
     const reason = String(body.reason || '').trim();
     const verificationNote = String(body.verification_note || '').trim();
-    const explanation = String(body.explanation || '').trim();
+    // Requirement 5 / 9: management never repeats themselves. The reconciliation
+    // instructions ARE the explanation (the UI sends them here), so the reason is
+    // the only thing typed separately. An explanation is still required — it just
+    // may come from the instructions or from the reason itself.
+    const explanationInput = String(body.explanation || '').trim();
+    const explanation = explanationInput || reason;
     if (reason.length < 10) return res.status(400).json({ error: 'A reason of at least 10 characters is required' });
     if (explanation.length < 20) {
-      return res.status(400).json({ error: 'A management explanation of at least 20 characters is required before saving' });
+      return res.status(400).json({
+        error: 'A management explanation of at least 20 characters is required before saving. Write the reconciliation instructions — they are recorded as the explanation.',
+      });
     }
     for (const pat of engine.RESERVED_REASON_PATTERNS) {
       if (pat.test(reason)) {
@@ -504,6 +511,24 @@ router.post('/units/:code/save', async (req, res) => {
     }
     if (body.confirmed !== true) {
       return res.status(400).json({ error: 'confirmed:true is required for Final Approval & Save' });
+    }
+
+    // An approved month must not drift silently: once MONTH RECONCILED –
+    // APPROVED, only a unit explicitly reopened (audited override) may be
+    // corrected. Refused up front, before any work, for every payload.
+    const monthStates = await engine.loadMonthStates(month);
+    const approvedMonth = monthStates.monthApprovals[0] || null;
+    if (approvedMonth) {
+      const unitState = (monthStates.units[tenantCode] || {}).state || 'PENDING';
+      if (unitState !== 'REOPENED – CORRECTION REQUIRED') {
+        return res.status(409).json({
+          error: `${month} is MONTH RECONCILED – APPROVED. A saved unit of an approved month cannot be changed directly — use EDIT / REOPEN first (it records an audited override).`,
+          requires_reopen: true,
+          state: unitState,
+          approved_at: approvedMonth.created_at,
+          approved_by: approvedMonth.actor,
+        });
+      }
     }
 
     const payments = await engine.loadPeriodPayments(tenantCode, month);
@@ -890,6 +915,211 @@ router.post('/monthly/approve', async (req, res) => {
   } catch (err) {
     console.error('[reconciliation] monthly approve failed:', err);
     res.status(500).json({ error: 'Final monthly approval failed: ' + err.message });
+  }
+});
+
+// ── interpret management's written instructions (no writes, no documents) ───
+// Requirement 2: the instruction slot. The interpreter is deterministic and
+// server-side; it proposes how the EXISTING receipts should be allocated and
+// asks for clarification when the text does not match the records. It can never
+// save: the proposal only fills the editable allocation cells.
+const interpreter = require('../services/reconciliationInterpreter');
+
+router.post('/units/:code/interpret', async (req, res) => {
+  try {
+    const month = String(req.body?.month || '');
+    if (!requireMonth(res, month)) return;
+    const tenantCode = req.params.code;
+    const tenant = await engine.loadTenant(tenantCode);
+    if (!tenant) return res.status(404).json({ error: 'Tenant not found' });
+    const text = String(req.body?.text || '');
+    const payments = await engine.loadPeriodPayments(tenantCode, month);
+    const current = {};
+    for (const p of payments) {
+      current[p.id] = engine.categoriesOf(
+        engine.parseBd(p.allocation_breakdown), p.amount, p.payment_type, month);
+    }
+    const result = interpreter.interpretInstruction({ text, month, receipts: payments, current });
+    // Name the receipts in the clarification text so management can act on it.
+    const byId = new Map(payments.map((p) => [String(p.id), p]));
+    const clarifications = result.clarifications.map((c) => ({
+      ...c,
+      receipt_number: c.payment_id != null
+        ? (byId.get(String(c.payment_id)) || {}).receipt_number || null
+        : null,
+    }));
+    const rentByMonthTotals = {};
+    for (const row of result.proposal?.receipts || []) {
+      for (const [m, v] of Object.entries(row.rentByMonth || {})) {
+        rentByMonthTotals[m] = (rentByMonthTotals[m] || 0) + Number(v || 0);
+      }
+    }
+    res.json({
+      month,
+      tenant_code: tenantCode,
+      text,
+      interpretations: result.interpretations,
+      clarifications,
+      notes: result.notes,
+      coverage: result.coverage,
+      proposal: result.proposal
+        ? {
+          month,
+          receipts: result.proposal.receipts,
+          charges: result.proposal.charges,
+          opening: result.proposal.opening,
+        }
+        : null,
+      rent_months: engine.rentMonthsFor(month, { rent_by_month: rentByMonthTotals }, tenant),
+      management_only: true,
+      writes_nothing: true,
+    });
+  } catch (err) {
+    console.error('[reconciliation] interpret failed:', err);
+    res.status(500).json({ error: 'Could not interpret the instructions: ' + err.message });
+  }
+});
+
+// ── EDIT / REOPEN a saved reconciliation (requirement 6) ─────────────────────
+// A saved reconciliation is never permanently locked. Reopening is explicit and
+// audited, and it voids the property closure so the month cannot stay approved
+// on figures that are being changed. Once the MONTH is finally approved,
+// reopening additionally needs a separately-named override — an approved month
+// must never drift silently.
+router.post('/units/:code/reopen', async (req, res) => {
+  try {
+    const month = String(req.body?.month || '');
+    if (!requireMonth(res, month)) return;
+    const tenantCode = req.params.code;
+    const tenant = await engine.loadTenant(tenantCode);
+    if (!tenant) return res.status(404).json({ error: 'Tenant not found' });
+
+    const reason = String(req.body?.reason || '').trim();
+    if (reason.length < 10) {
+      return res.status(400).json({ error: 'A reopen reason of at least 10 characters is required' });
+    }
+    if (req.body?.confirmed !== true) {
+      return res.status(400).json({ error: 'confirmed:true is required to reopen a saved reconciliation' });
+    }
+
+    const states = await engine.loadMonthStates(month);
+    const existing = states.units[tenantCode];
+    if (!existing || existing.state === 'PENDING' || existing.state.includes('FLAGGED')) {
+      return res.status(409).json({
+        error: 'This unit has no saved reconciliation to reopen. Open it and use the normal workflow.',
+        state: existing ? existing.state : 'PENDING',
+      });
+    }
+    if (existing.state === 'REOPENED – CORRECTION REQUIRED') {
+      return res.json({
+        ok: true,
+        already_reopened: true,
+        state: existing.state,
+        reopened_at: existing.created_at,
+        message: 'This unit is already reopened and awaiting correction.',
+      });
+    }
+
+    const approved = states.monthApprovals[0] || null;
+    const override = req.body?.override_month === true;
+    const overrideReason = String(req.body?.override_reason || '').trim();
+    if (approved && !override) {
+      return res.status(409).json({
+        error: `${month} is MONTH RECONCILED – APPROVED (${String(approved.created_at).slice(0, 16)} by ${approved.actor}). Reopening a unit of an approved month requires an explicit override — the approved report must not change silently.`,
+        requires_override: true,
+        approved_at: approved.created_at,
+        approved_by: approved.actor,
+      });
+    }
+    if (approved && override && overrideReason.length < 20) {
+      return res.status(400).json({
+        error: 'An override reason of at least 20 characters is required to reopen a unit of an approved month',
+      });
+    }
+
+    const savedAt = new Date().toISOString();
+    const paybill = String(tenant.house_paybill_number || '');
+    const base = {
+      tenant_code: tenantCode,
+      month,
+      property_name: tenant.property_name || '',
+      house_paybill_number: paybill,
+      unit_number: tenant.unit_label || tenantCode,
+      reason,
+      reopened_at: savedAt,
+    };
+
+    // Void the property closure first so the month can no longer look complete.
+    const closure = states.propertyClosures[paybill] || null;
+    if (closure) {
+      await store.logAudit({
+        actor: req.user?.username || 'system',
+        action: 'reconciliation_property_reopened',
+        entityType: 'property',
+        entityId: paybill,
+        details: {
+          month,
+          house_paybill_number: paybill,
+          property_name: tenant.property_name || '',
+          reason: `Unit ${tenant.unit_label || tenantCode} reopened for correction`,
+          voided_closure_id: closure.id || null,
+          reopened_at: savedAt,
+        },
+      });
+    }
+
+    // Reopening an approved month is its own named, audited act.
+    let monthReopenAuditId = null;
+    if (approved) {
+      const r = await store.logAudit({
+        actor: req.user?.username || 'system',
+        action: 'reconciliation_month_reopened',
+        entityType: 'report_month',
+        entityId: month,
+        details: {
+          month,
+          tenant_code: tenantCode,
+          unit_number: tenant.unit_label || tenantCode,
+          override: true,
+          override_reason: overrideReason,
+          voided_approval_id: approved.id || null,
+          reopened_by: req.user?.username || 'system',
+          reopened_at: savedAt,
+        },
+      });
+      monthReopenAuditId = r?.id || null;
+    }
+
+    const audit = await store.logAudit({
+      actor: req.user?.username || 'system',
+      action: 'reconciliation_reopened',
+      entityType: 'tenant',
+      entityId: tenantCode,
+      details: {
+        ...base,
+        previous_state: existing.state,
+        previous_record_id: existing.id || null,
+        override_month: approved ? true : false,
+        state: 'REOPENED – CORRECTION REQUIRED',
+        records_changed: false,
+      },
+    });
+
+    res.json({
+      ok: true,
+      tenant_code: tenantCode,
+      month,
+      state: 'REOPENED – CORRECTION REQUIRED',
+      previous_state: existing.state,
+      reopened_at: savedAt,
+      audit_id: audit?.id || null,
+      month_reopen_audit_id: monthReopenAuditId,
+      property_closure_voided: !!closure,
+      message: 'Reopened for correction. The original saved reconciliation is preserved in the audit trail; correct it and save the revised allocation.',
+    });
+  } catch (err) {
+    console.error('[reconciliation] reopen failed:', err);
+    res.status(500).json({ error: 'Reopen failed: ' + err.message });
   }
 });
 

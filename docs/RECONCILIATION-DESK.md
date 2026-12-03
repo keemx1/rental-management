@@ -64,6 +64,108 @@ FINAL APPROVAL → REPORTS REGENERATED.**
     Report, its Executive Summary and all dependent sheets are computed live
     from those records, so every download reflects them).
 
+## Management instructions (Dec 2026 enhancement)
+
+**Requirement:** management should be able to *explain* how a tenant's existing
+payments should be allocated, in ordinary written words, and have the system work
+out the allocations — instead of only clicking numbers into a grid.
+
+A dedicated **Reconciliation instructions** box sits before the allocation editor.
+Management pastes or types instructions, for example:
+
+> The system has incorrectly recorded an overpayment of KES 16,000 for this
+> tenant. This is not an overpayment. The KES 16,000 comprises KES 2,000 garbage
+> fee, KES 7,000 security deposit and KES 7,000 October rent. The additional
+> KES 7,000 payment is for November rent. Recalculate the November balance.
+
+**Read instructions & propose allocation** interprets those words and fills the
+allocation table for review. The interpreter is **deterministic and server-side**
+(`backend/services/reconciliationInterpreter.js`) — no external service, no
+tenant financial text ever leaves the machine, and the same words always give the
+same reading. Every phrase it consumed is echoed back as *How your words were
+read*, so management can see the reading and correct it by hand.
+
+Safety contract:
+
+- **Instructions never write.** They can only fill the editable allocation cells.
+  Nothing is saved until Approve & Save.
+- **Nothing is invented.** An amount that matches no receipt, a receipt number
+  that does not exist, or figures that do not add up are answered with a specific
+  clarification question — never guessed.
+- **A receipt is only allocated to a real payment of the unit.** References are
+  matched against the actual `payments` rows.
+
+Understood phrasings include `X comprises A, B and C`, `KES n garbage fee`,
+`KES n October rent`, `the additional KES n payment is for …`, `receipt 003208`,
+`transaction SGH7X2`, and `this is not an overpayment` (which clears the
+overpayment rather than allocating it).
+
+## Month-labelled rent
+
+Rent is allocated to a **named month** — `Rent – October 2026`, `Rent – November
+2026` — rather than to a single anonymous rent bucket. The editor shows one rent
+column per month, and the preview lists each month as its own row.
+
+Storage keeps the report's existing two buckets, so the report maths is untouched:
+
+| Allocated to | Lands in | Meaning |
+|---|---|---|
+| the reconciled month or later | `rentSettled` | this month's rent |
+| an **earlier** month | `arrearsSettled` | settles brought-forward arrears |
+
+That mapping is deliberate: brought-forward arrears *are* earlier-month unpaid
+rent, so "Rent – October" is the management-facing name for the arrears bucket.
+`allocation_breakdown.rentByMonth` is stored alongside so a later reconciliation
+and the audit trail can still see which month each allocation settled.
+
+The preview's allocation table shows **every** category even at zero and keeps
+refundable deposits, one-time charges, recurring monthly charges and
+previous-month settlements visibly distinguished. Per receipt it shows the
+receipt number, transaction code / bank reference, payment date, original amount,
+the allocation of that transaction and the reporting month each allocation
+settles. A final panel reports total received, total allocated, unallocated,
+opening arrears / advance / credit, the remaining rent balance and the final
+tenant position.
+
+Validation: the per-month rent split must equal the rent total.
+
+## Edit / Reopen a saved reconciliation
+
+A saved reconciliation is **never permanently locked**. `EDIT / REOPEN this
+reconciliation` reopens it for correction. The reopen is explicit, requires a
+reason and `confirmed`, and is itself audited (`reconciliation_reopened`). The
+original saved version is preserved — a second save writes a second
+`reconciliation_allocation` row, never an overwrite.
+
+Reopening a unit of a **closed property** also voids that closure
+(`reconciliation_property_reopened`), so the month cannot stay approved on figures
+that are being changed.
+
+Once the month is **MONTH RECONCILED – APPROVED**, an approved month must not
+drift silently:
+
+- `POST /units/:code/save` is refused (409, `requires_reopen`) unless the unit is
+  currently `REOPENED – CORRECTION REQUIRED`.
+- `POST /units/:code/reopen` demands a **separately-named override** with its own
+  reason of 20+ characters (409, `requires_override`), and records
+  `reconciliation_month_reopened` — an explicit, audited act. Reopening voids the
+  month's approval until it is approved again.
+
+## Streamlined approval
+
+Management types **one** short correction reason. The reconciliation instructions
+themselves are recorded as the full management explanation, so nothing is typed
+twice. The separate "Management Approval" step was removed — it was a client-side
+gate that added a click without adding a control; the server re-validates
+everything regardless. The flow is now **Preview → review → Approve & Save**, with
+a single confirmation at the point of writing.
+
+The verification checklist and the verification note (required only when flags
+appear) are unchanged.
+
+Per-tenant isolation (requirement 8): opening a unit **clears** the instruction,
+reason and verification fields. Nothing is carried over from the previous unit.
+
 ## Guarantees
 
 - **Idempotent** — saving the identical reconciliation twice is refused; the
@@ -129,6 +231,14 @@ sections — start it with this flag first.
 
 ## Tests
 
+- `tests/test_reconciliation_instructions.js` — the Dec 2026 enhancements: the
+  written-instruction interpreter against the worked example above (including the
+  clarification paths: unclear text, unknown receipt, figures that do not add up),
+  month-labelled rent and the complete preview table, the bucket mapping (earlier
+  month → arrears), edit / reopen with the original preserved, and the
+  approved-month guard with its named override, and month-label hygiene (a
+  cleared rent split must not leave stale labels behind in the stored
+  allocation). **75 checks.**
 - `tests/test_reconciliation_allocation.js` — the BH23 November 2026 case
   (receipts 17,000/14,000/2,200, the mis-classified KES 3,000 refundable water
   deposit, a live KES 800 water invoice): preview read-only, save guards,

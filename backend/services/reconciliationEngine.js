@@ -148,17 +148,69 @@ async function loadReconciliationState(tenantCode, month) {
 
 // ── allocation maths ─────────────────────────────────────────────────────────
 
+/**
+ * Month-labelled rent.
+ *
+ * Management allocates rent to a NAMED month ("Rent – October 2026"). Storage
+ * keeps the report's existing two buckets:
+ *   rent    (rentSettled)   = rent allocated to the reconciled month or later
+ *   arrears (arrearsSettled)= rent allocated to an EARLIER month + non-rent B/F
+ * because that is exactly what brought-forward arrears are: last month's unpaid
+ * rent. The report maths is therefore untouched while the desk speaks in months.
+ */
+function rentSplit(rentByMonth, month) {
+  const entries = Object.entries(rentByMonth || {})
+    .filter(([, v]) => Number(v) > 0)
+    .map(([m, v]) => [String(m), money(v)]);
+  let current = 0;
+  let prior = 0;
+  for (const [m, v] of entries) {
+    if (month && m < month) prior = money(prior + v);
+    else current = money(current + v);
+  }
+  return { current, prior, byMonth: Object.fromEntries(entries) };
+}
+
+/**
+ * The rent month rows to show for this case: the reconciled month, any month a
+ * rent allocation already targets, and — when there are brought-forward arrears
+ * — the month immediately before it, because that is the month those arrears are
+ * rent for.
+ */
+function rentMonthsFor(month, consolidated, tenant) {
+  const set = new Set([month]);
+  for (const m of Object.keys(consolidated?.rent_by_month || {})) set.add(String(m));
+  if (num(tenant?.arrears) > 0) {
+    const d = new Date(`${month}-15T12:00:00`);
+    d.setMonth(d.getMonth() - 1);
+    set.add(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`);
+  }
+  return [...set].sort();
+}
+
 /** Category totals of one payment's breakdown (editor vocabulary). */
-function categoriesOf(bd, amount, paymentType) {
+function categoriesOf(bd, amount, paymentType, month) {
   const isDepositType = (paymentType || 'rent') === 'deposit';
   const out = {};
   for (const c of CATEGORIES) out[c.key] = 0;
   if (isDepositType) {
     // A payment typed "deposit" IS deposit money in full (report rule).
     out.security_deposit = money(amount);
+    out.rentByMonth = {};
     return out;
   }
   for (const c of CATEGORIES) out[c.key] = money(bd[c.bd]);
+  // Legacy rows have no month labels: their whole rent bucket is the rent of the
+  // period being examined.
+  // Rows saved before month labelling (and rows whose rent was cleared) carry no
+  // month map: their whole rent bucket is the rent of the period being examined.
+  const storedMonths = (bd.rentByMonth && typeof bd.rentByMonth === 'object') ? bd.rentByMonth : {};
+  const labelled = Object.entries(storedMonths)
+    .filter(([, v]) => Number(v) > 0)
+    .map(([m, v]) => [String(m), money(v)]);
+  out.rentByMonth = labelled.length
+    ? Object.fromEntries(labelled)
+    : (month ? { [month]: money(out.rent) } : {});
   // Legacy rows without an explicit overpayment bucket: the genuine excess is
   // whatever the other categories leave behind (report rule).
   if (bd.overpayment == null) {
@@ -174,6 +226,17 @@ function breakdownFor(payment, alloc, chain) {
   const before = parseBd(payment.allocation_breakdown);
   const bd = { ...before };
   for (const c of CATEGORIES) bd[c.bd] = money(alloc[c.key] || 0);
+  // Month labels ride along so a later reconciliation (and the audit trail) can
+  // still see which month each rent allocation settled. Always set explicitly —
+  // never delete — because the save merges this object over the stored
+  // breakdown, and a missing key would leave stale month labels behind.
+  if (alloc.rentByMonth && Object.keys(alloc.rentByMonth).length) {
+    bd.rentByMonth = Object.fromEntries(
+      Object.entries(alloc.rentByMonth).filter(([, v]) => Number(v) > 0)
+        .map(([m, v]) => [String(m), money(v)]));
+  } else {
+    bd.rentByMonth = {};
+  }
   // Keep the running "still owed after this receipt" chain truthful for the
   // corrected allocation (payment_date order — the same order the report uses
   // to pick the authoritative opening arrears snapshot).
@@ -252,10 +315,18 @@ function snapshotPlan(payments, allocByPayment, charges, openingArrears) {
 /** Consolidated category totals + per-receipt allocated/unallocated. */
 function consolidate(payments, allocByPayment) {
   const totals = Object.fromEntries(CATEGORY_KEYS.map((k) => [k, 0]));
+  const rentByMonthTotals = {};
   const receipts = payments.map((p) => {
     const alloc = allocByPayment[p.id] || {};
     const allocated = money(CATEGORY_KEYS.reduce((s, k) => s + money(alloc[k] || 0), 0));
     for (const k of CATEGORY_KEYS) totals[k] = money(totals[k] + money(alloc[k] || 0));
+    const rentByMonth = {};
+    for (const [m, v] of Object.entries(alloc.rentByMonth || {})) {
+      if (Number(v) > 0) {
+        rentByMonth[m] = money((rentByMonth[m] || 0) + money(v));
+        rentByMonthTotals[m] = money((rentByMonthTotals[m] || 0) + money(v));
+      }
+    }
     return {
       payment_id: p.id,
       receipt_number: p.receipt_number || '',
@@ -265,12 +336,14 @@ function consolidate(payments, allocByPayment) {
       amount: money(p.amount),
       allocated,
       unallocated: money(num(p.amount) - allocated),
+      rent_by_month: rentByMonth,
     };
   });
   const totalReceived = money(payments.reduce((s, p) => s + num(p.amount), 0));
   const totalAllocated = money(CATEGORY_KEYS.reduce((s, k) => s + totals[k], 0));
   return {
     categories: totals,
+    rent_by_month: rentByMonthTotals,
     receipts,
     total_received: totalReceived,
     total_allocated: totalAllocated,
@@ -295,14 +368,45 @@ function validateProposal({ payments, proposal }) {
     if (!p) { errors.push(`Receipt payment ${id || '(missing id)'} is not part of this unit's ${proposal.month} payments`); continue; }
     if (seen.has(id)) { errors.push(`Receipt ${p.receipt_number || id} is listed twice`); continue; }
     seen.add(id);
+    // Month-labelled rent: management splits one receipt's rent across named
+    // months. Earlier months settle brought-forward arrears, so they land in the
+    // arrears bucket — the report's own meaning of that bucket.
+    const rentByMonth = {};
+    if (entry.rentByMonth && typeof entry.rentByMonth === 'object') {
+      for (const [m, v] of Object.entries(entry.rentByMonth)) {
+        if (v === undefined || v === null || v === '') continue;
+        const n = money(v);
+        if (!/^\d{4}-\d{2}$/.test(String(m))) {
+          errors.push(`${p.receipt_number || id}: rent month "${m}" must be YYYY-MM`);
+          continue;
+        }
+        if (!(n >= 0)) errors.push(`${p.receipt_number || id}: rent for ${m} must be a non-negative amount`);
+        else rentByMonth[String(m)] = money((rentByMonth[String(m)] || 0) + n);
+      }
+    }
+    const rentTotal = Object.values(rentByMonth).reduce((s, v) => s + v, 0);
+    const rentPlain = money(entry.rent);
+    if (Object.keys(rentByMonth).length && Math.abs(rentTotal - rentPlain) >= 0.01) {
+      errors.push(`${p.receipt_number || id}: rent by month (${rentTotal}) does not equal the rent total (${rentPlain})`);
+    }
+    const split = rentSplit(rentByMonth, proposal.month);
+    const useSplit = Object.keys(rentByMonth).length > 0;
+
     const alloc = {};
     let allocated = 0;
     for (const key of CATEGORY_KEYS) {
       const v = money(entry[key]);
       if (!(v >= 0)) errors.push(`${p.receipt_number || id}: ${key} must be a non-negative amount`);
       alloc[key] = v;
-      allocated += v;
     }
+    if (useSplit) {
+      alloc.rent = split.current;
+      alloc.arrears = money(money(entry.arrears) + split.prior);
+      alloc.rentByMonth = split.byMonth;
+    } else {
+      alloc.rentByMonth = {};
+    }
+    for (const key of CATEGORY_KEYS) allocated += alloc[key];
     allocated = money(allocated);
     const diff = money(num(p.amount) - allocated);
     if (Math.abs(diff) >= 0.01) {
@@ -462,8 +566,11 @@ async function buildCase(tenantCode, month) {
     throw err;
   }
   const currentAlloc = {};
-  for (const p of payments) currentAlloc[p.id] = categoriesOf(parseBd(p.allocation_breakdown), p.amount, p.payment_type);
+  for (const p of payments) {
+    currentAlloc[p.id] = categoriesOf(parseBd(p.allocation_breakdown), p.amount, p.payment_type, month);
+  }
   const consolidated = consolidate(payments, currentAlloc);
+  const rentMonths = rentMonthsFor(month, consolidated, tenant);
   const waterCharge = waterInvoices.length
     ? money(waterInvoices.reduce((s, w) => s + num(w.amount), 0))
     : money(tenant.water_charge_amount);
@@ -529,8 +636,10 @@ async function buildCase(tenantCode, month) {
       payment_type: p.payment_type || 'rent',
       billing_period: p.billing_period || '',
       allocations: currentAlloc[p.id],
+      rent_by_month: currentAlloc[p.id]?.rentByMonth || {},
     })),
     consolidated,
+    rent_months: rentMonths,
     reconciliation: {
       state: (monthStates.units[tenantCode] || {}).state || 'PENDING',
       record: monthStates.units[tenantCode] || null,
@@ -583,8 +692,9 @@ async function previewCase(tenantCode, month, proposal, { explanation, checklist
   const fixes = snapshotPlan(payments, allocByPayment, fullCharges, fullOpening.arrears);
   // Same counter derivation the save writes: preview and saved report share it.
   const oldConsolidated = consolidate(payments, Object.fromEntries(payments.map((p) => [
-    p.id, categoriesOf(parseBd(p.allocation_breakdown), p.amount, p.payment_type)])));
+    p.id, categoriesOf(parseBd(p.allocation_breakdown), p.amount, p.payment_type, month)])));
   const proposed = consolidate(payments, allocByPayment);
+  const rentMonths = rentMonthsFor(month, proposed, tenant);
   const extras = {
     totals: proposed.categories,
     oldTotals: oldConsolidated.categories,
@@ -610,6 +720,9 @@ async function previewCase(tenantCode, month, proposal, { explanation, checklist
     corrected: { label: `CORRECTED ${month} REPORT — AFTER APPROVED ALLOCATION`, ...corrected },
     comparison,
     consolidated,
+    rent_months: rentMonths,
+    allocation_table: buildAllocationTable({ consolidated, corrected, rentMonths, month }),
+    position: buildPosition({ consolidated, corrected, opening: fullOpening, charges: fullCharges, rentMonths }),
     per_receipt: consolidated.receipts,
     snapshot_fixes: fixes,
     flags,
@@ -619,6 +732,75 @@ async function previewCase(tenantCode, month, proposal, { explanation, checklist
     fingerprint: fingerprintOf({ month, tenantCode, payload }),
     management_only: true,
   };
+}
+
+/**
+ * The management allocation table (requirement 4). Every category stays visible
+ * even at zero; deposits, one-time charges and recurring monthly charges are
+ * explicitly grouped; rent is broken out by the month it settles.
+ */
+function buildAllocationTable({ consolidated, rentMonths, month }) {
+  const cats = consolidated.categories;
+  const rows = [
+    { key: 'security_deposit', label: 'Security deposit', group: 'deposit', amount: cats.security_deposit },
+    { key: 'water_deposit', label: 'Water deposit', group: 'deposit', amount: cats.water_deposit },
+    { key: 'garbage', label: 'Garbage fee', group: 'monthly', amount: cats.garbage },
+    { key: 'water', label: 'Water charges', group: 'monthly', amount: cats.water },
+    ...(rentMonths || []).map((m) => ({
+      key: `rent_${m}`,
+      label: `Rent – ${monthLabel(m)}`,
+      group: String(m) < String(month) ? 'carried' : 'monthly',
+      amount: money((consolidated.rent_by_month || {})[m]),
+    })),
+    { key: 'penalty', label: 'Penalties', group: 'monthly', amount: cats.penalty },
+    { key: 'arrears', label: 'Arrears brought forward (non-rent)', group: 'carried', amount: cats.arrears },
+    { key: 'agreement', label: 'Agreement fee', group: 'one_time', amount: cats.agreement },
+    { key: 'other', label: 'Other applicable charges', group: 'other', amount: cats.other },
+    { key: 'advance', label: 'Advance / overpayment', group: 'other', amount: cats.advance },
+  ];
+  return {
+    rows,
+    total_allocated: consolidated.total_allocated,
+    total_received: consolidated.total_received,
+    unallocated: consolidated.unallocated,
+    grouping: {
+      deposit: 'Refundable deposits (returned to the tenant on exit)',
+      one_time: 'One-time charges',
+      monthly: 'Recurring monthly charges',
+      carried: 'Settles a previous month',
+    },
+  };
+}
+
+/** Final tenant position after the allocation (requirement 4). */
+function buildPosition({ consolidated, corrected, opening, charges, rentMonths }) {
+  const rentRemaining = money(Math.max(0, num(charges?.monthly_rent) - num(consolidated.categories.rent)));
+  return {
+    total_received: consolidated.total_received,
+    total_allocated: consolidated.total_allocated,
+    unallocated: consolidated.unallocated,
+    opening_arrears: money(opening?.arrears),
+    opening_advance: money(opening?.advance_rent_balance),
+    opening_credit: money(opening?.credit_balance),
+    remaining_rent_balance: rentRemaining,
+    outstanding_balance: Math.max(0, num(corrected?.balance)),
+    overpayment: Math.max(0, -num(corrected?.balance)),
+    status: String(corrected?.status || ''),
+    rent_months: rentMonths || [],
+    final_position: num(corrected?.balance) > 0.005
+      ? `OUTSTANDING KES ${money(corrected.balance)}`
+      : num(corrected?.balance) < -0.005
+        ? `OVERPAYMENT KES ${money(-corrected.balance)}`
+        : 'CLEARED',
+  };
+}
+
+/** "2026-10" -> "October 2026" */
+function monthLabel(month) {
+  const [y, m] = String(month).split('-');
+  const names = ['January', 'February', 'March', 'April', 'May', 'June',
+    'July', 'August', 'September', 'October', 'November', 'December'];
+  return `${names[Number(m) - 1] || m} ${y}`;
 }
 
 function buildComparison(original, corrected, consolidated) {
@@ -731,46 +913,79 @@ function buildFlags({ tenant, month, original, corrected, consolidated, waterInv
 // States per unit for a reporting month:
 //   RECONCILED – SAVED          audited correction applied (reconciliation_allocation)
 //   CONFIRMED – NO CHANGES      management attested the records (reconciliation_confirmed)
+//   REOPENED – CORRECTION REQUIRED  a saved reconciliation was reopened for editing
 //   FLAGGED – NEEDS VERIFICATION  pending, and the records carry data flags
 //   PENDING                     not yet processed
-// Property closure and month approval are their own audited records.
+// Property closure and month approval are their own audited records, and each
+// can be voided by its matching *_reopened record (requirement 6: a saved
+// reconciliation is never permanently locked, but an approved month cannot
+// drift silently — reopening one is a separate, explicitly audited act).
 
 const STATE_ACTIONS = ['reconciliation_allocation', 'reconciliation_confirmed',
-  'reconciliation_property_closed', 'reconciliation_month_approved'];
+  'reconciliation_reopened', 'reconciliation_property_closed',
+  'reconciliation_property_reopened', 'reconciliation_month_approved',
+  'reconciliation_month_reopened'];
+
+const ACTION_STATE = {
+  reconciliation_allocation: 'RECONCILED – SAVED',
+  reconciliation_confirmed: 'CONFIRMED – NO CHANGES',
+  reconciliation_reopened: 'REOPENED – CORRECTION REQUIRED',
+};
 
 async function loadMonthStates(month) {
   const r = await query(
     `SELECT id, actor, action, entity_id AS tenant_code, details::text AS details, created_at::text AS created_at
        FROM audit_log
       WHERE action IN ('reconciliation_allocation', 'reconciliation_confirmed',
-        'reconciliation_property_closed', 'reconciliation_month_approved')
+        'reconciliation_reopened', 'reconciliation_property_closed',
+        'reconciliation_property_reopened', 'reconciliation_month_approved',
+        'reconciliation_month_reopened')
         AND CASE WHEN details ~ '^\\s*[{[]' THEN details::jsonb->>'month' END = $1
       ORDER BY created_at DESC, id DESC`, [month]);
   const units = {};
   const propertyClosures = {};
   const monthApprovals = [];
+  let approved = null;
   for (const row of r.rows) {
     let d = {};
     try { d = JSON.parse(row.details); } catch (_) { /* keep raw */ }
     const entry = { id: row.id, actor: row.actor, created_at: row.created_at, details: d };
-    if (row.action === 'reconciliation_property_closed') {
+
+    // Rows arrive newest-first: the first row seen for a key is the latest word
+    // on it, so a *_reopened record simply wins over the closure/approval that
+    // came before it.
+    if (row.action === 'reconciliation_property_closed'
+        || row.action === 'reconciliation_property_reopened') {
       const key = String(d.house_paybill_number || '');
-      if (!propertyClosures[key]) propertyClosures[key] = entry;
+      if (!propertyClosures[key]) {
+        propertyClosures[key] = row.action === 'reconciliation_property_closed'
+          ? entry
+          : { ...entry, reopened: true, mode: null };
+      }
       continue;
     }
-    if (row.action === 'reconciliation_month_approved') {
-      monthApprovals.push(entry);
+    if (row.action === 'reconciliation_month_approved'
+        || row.action === 'reconciliation_month_reopened') {
+      if (!approved) {
+        approved = row.action === 'reconciliation_month_approved'
+          ? entry
+          : { ...entry, reopened: true };
+      }
       continue;
     }
     const code = String(d.tenant_code || row.tenant_code || '');
     if (!code) continue;
-    const state = row.action === 'reconciliation_allocation' ? 'RECONCILED – SAVED' : 'CONFIRMED – NO CHANGES';
-    // Latest record wins; a corrected unit stays "saved" even if also confirmed.
-    if (!units[code] || (units[code].state !== 'RECONCILED – SAVED' && state === 'RECONCILED – SAVED')) {
-      units[code] = { state, ...entry };
-    }
+    if (!units[code]) units[code] = { state: ACTION_STATE[row.action] || 'PENDING', ...entry };
   }
-  return { units, propertyClosures, monthApprovals };
+  const propertyClosed = Object.fromEntries(
+    Object.entries(propertyClosures).map(([k, v]) => [k, v.reopened ? null : v]));
+  return {
+    units,
+    propertyClosures: propertyClosed,
+    propertyReopens: propertyClosures,
+    monthApprovals: approved && !approved.reopened ? [approved] : [],
+    monthReopen: approved && approved.reopened ? approved : null,
+  };
 }
 
 /**
@@ -882,7 +1097,9 @@ function summariseRows(rows) {
     confirmed_no_changes: confirmedCount,
     needs_verification: flaggedCount,
     pending: rows.length - savedCount - confirmedCount,
-    unchecked: rows.filter((x) => x.state === 'PENDING' || x.state.includes('FLAGGED')).map((x) => x.unit_number),
+    unchecked: rows.filter((x) => x.state === 'PENDING'
+      || x.state.includes('FLAGGED')
+      || x.state.includes('REOPENED')).map((x) => x.unit_number),
   };
 }
 
@@ -957,6 +1174,7 @@ async function monthlyOverview(month) {
       properties_open: properties.filter((p) => !p.closed).length,
     },
     approved: states.monthApprovals[0] || null,
+    month_reopen: states.monthReopen || null,
     ready_to_approve: properties.length > 0 && properties.every((p) => p.closed),
   };
 }
@@ -996,6 +1214,11 @@ module.exports = {
   counterChanges,
   buildCase,
   previewCase,
+  buildAllocationTable,
+  buildPosition,
+  rentSplit,
+  rentMonthsFor,
+  monthLabel,
   loadTenant,
   loadPeriodPayments,
   loadWaterInvoices,

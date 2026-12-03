@@ -4917,24 +4917,34 @@
         <p class="text-[11px] text-slate-500 mt-2">Water consumption comes from the recorded water invoice when one exists. Set the recurring flat water fields to 0 when that money was actually a refundable water deposit.</p>
       </div>
 
+      <!-- Reconciliation instructions (requirement 2) -->
+      <div class="glass-panel p-4">
+        <h3 class="font-orbitron text-lg text-white mb-1">5 · Reconciliation instructions</h3>
+        <p class="text-xs text-slate-400 mb-3">
+          Explain in your own words how this tenant's existing payments should be allocated — which receipt clears which
+          category and which month, and why an indicated overpayment, arrears or outstanding balance is wrong. The system
+          reads the instructions against the original payment records and fills the allocation below for your review.
+          <b class="text-amber-300">Nothing is saved from these instructions.</b>
+        </p>
+        <textarea id="rd-instruction" rows="6" class="cyber-input" placeholder="e.g. The system has incorrectly recorded an overpayment of KES 16,000 for this tenant. This is not an overpayment. The KES 16,000 comprises KES 2,000 garbage fee, KES 7,000 security deposit and KES 7,000 October rent. The additional KES 7,000 payment is for November rent."></textarea>
+        <div class="flex flex-wrap gap-2 mt-3 items-center">
+          <button type="button" id="rd-interpret-btn" class="qc-btn text-xs">Read instructions &amp; propose allocation</button>
+          <button type="button" id="rd-clear-instruction-btn" class="qc-btn text-xs">Clear</button>
+          <span id="rd-interpret-hint" class="text-xs font-mono text-slate-400">Write the instructions, then let the system propose the allocation. You can also fill the allocation by hand.</span>
+        </div>
+        <div id="rd-interpret-result" class="mt-3 space-y-2 text-xs font-mono"></div>
+      </div>
+
       <!-- Per-receipt allocation editor -->
       <div class="glass-panel p-4">
         <div class="flex flex-wrap items-center justify-between gap-3 mb-1">
-          <h3 class="font-orbitron text-lg text-white">5 · Payment allocation</h3>
+          <h3 class="font-orbitron text-lg text-white">6 · Payment allocation</h3>
           <span id="rd-receipts-total" class="text-xs font-mono text-slate-400"></span>
         </div>
-        <p class="text-xs text-slate-400 mb-3">Allocate every receipt across the categories below. Original receipt numbers, dates, amounts and M-Pesa / bank references are locked and never changed.</p>
+        <p class="text-xs text-slate-400 mb-3">Allocate every receipt across the categories below. Rent is split by the month it settles. Original receipt numbers, dates, amounts and M-Pesa / bank references are locked and never changed.</p>
         <div class="overflow-x-auto">
           <table class="cyber-table text-xs">
-            <thead>
-              <tr>
-                <th>Receipt</th><th>Date</th><th>Ref</th><th class="text-right">Amount</th>
-                <th class="text-right">Rent</th><th class="text-right">Security dep.</th><th class="text-right">Water dep.</th>
-                <th class="text-right">Garbage</th><th class="text-right">Water</th><th class="text-right">Penalty</th>
-                <th class="text-right">Arrears</th><th class="text-right">Agreement</th><th class="text-right">Advance / overpay</th>
-                <th class="text-right">Unallocated</th>
-              </tr>
-            </thead>
+            <thead id="rd-alloc-thead"></thead>
             <tbody id="rd-alloc-tbody"></tbody>
             <tfoot id="rd-alloc-tfoot"></tfoot>
           </table>
@@ -4943,42 +4953,77 @@
 
       <!-- Consolidated allocation -->
       <div class="glass-panel p-4">
-        <h3 class="font-orbitron text-lg text-white mb-3">6 · Consolidated allocation</h3>
+        <h3 class="font-orbitron text-lg text-white mb-3">7 · Consolidated allocation</h3>
         <div class="grid grid-cols-2 md:grid-cols-4 gap-2" id="rd-consolidated"></div>
         <div id="rd-balance-check" class="text-xs font-mono mt-3"></div>
       </div>
 
       <!-- Preview + approval -->
       <div class="glass-panel p-4">
-        <h3 class="font-orbitron text-lg text-white mb-3">7 · Correction preview & approval</h3>
+        <h3 class="font-orbitron text-lg text-white mb-3">8 · Reconciliation preview &amp; approval</h3>
+
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div>
+            <div class="form-label">Allocation breakdown</div>
+            <table class="cyber-table text-xs">
+              <thead><tr><th>Allocation category</th><th class="text-right">Amount</th></tr></thead>
+              <tbody id="rd-alloc-table"></tbody>
+              <tfoot id="rd-alloc-table-foot"></tfoot>
+            </table>
+          </div>
+          <div>
+            <div class="form-label">Final tenant position</div>
+            <div id="rd-position" class="grid grid-cols-2 gap-2"></div>
+          </div>
+        </div>
+
+        <div class="form-label mt-4">Every receipt and its allocation</div>
+        <div class="overflow-x-auto">
+          <table class="cyber-table text-xs">
+            <thead><tr>
+              <th>Receipt</th><th>Transaction / bank ref</th><th>Date</th><th class="text-right">Original amount</th>
+              <th>Allocation</th><th>Reporting month</th><th class="text-right">Allocated</th><th class="text-right">Unallocated</th>
+            </tr></thead>
+            <tbody id="rd-perreceipt-tbody"></tbody>
+          </table>
+        </div>
+
+        <div class="form-label mt-4">Original report vs corrected report</div>
         <div class="overflow-x-auto">
           <table class="cyber-table text-xs">
             <thead><tr><th>Field</th><th class="text-right">Original report</th><th class="text-right">Corrected report</th><th>Change</th></tr></thead>
             <tbody id="rd-compare-tbody"></tbody>
           </table>
         </div>
+
         <div class="grid grid-cols-1 md:grid-cols-2 gap-3 mt-4">
           <div>
-            <label class="form-label">Management explanation</label>
-            <textarea id="rd-explanation" rows="5" class="cyber-input" placeholder="Explain what was reconciled, against which receipts, and why the original figures were incorrect."></textarea>
+            <label class="form-label">Correction reason (required — the one explanation)</label>
+            <textarea id="rd-reason" rows="3" class="cyber-input" placeholder="e.g. Receipt 006008 was recorded as overpayment; it settles garbage, deposit and October rent."></textarea>
+            <p class="text-[11px] text-slate-500 mt-1">One short reason is enough. Your reconciliation instructions above are recorded with the save as the full explanation — you do not have to repeat them.</p>
           </div>
           <div>
             <div class="form-label">Management verification checklist</div>
             <div id="rd-checklist" class="space-y-1 text-xs font-mono"></div>
           </div>
         </div>
+        <div class="mt-3">
+          <label class="form-label">Verification note (required when flags appear)</label>
+          <textarea id="rd-verification" rows="2" class="cyber-input" placeholder="Receipt / bank statement / audit reference checked"></textarea>
+        </div>
+
         <div class="flex flex-wrap gap-2 mt-3 items-center">
-          <button type="button" id="rd-preview-btn" class="qc-btn text-xs">1 · Preview Corrections</button>
-          <button type="button" id="rd-approve-btn" class="qc-btn text-xs" disabled>2 · Management Approval</button>
-          <button type="button" id="rd-save-btn" class="qc-btn qc-btn-primary text-xs" disabled>3 · Final Approval & Save</button>
-          <span id="rd-hint" class="text-xs font-mono text-slate-400">Nothing is written until Final Approval & Save.</span>
+          <button type="button" id="rd-preview-btn" class="qc-btn text-xs">1 · Preview corrections</button>
+          <button type="button" id="rd-save-btn" class="qc-btn qc-btn-primary text-xs" disabled>2 · Approve &amp; Save</button>
+          <button type="button" id="rd-reopen-btn" class="qc-btn text-xs hidden">Edit / Reopen this reconciliation</button>
+          <span id="rd-hint" class="text-xs font-mono text-slate-400">Nothing is written until Approve &amp; Save.</span>
         </div>
         <div id="rd-flags" class="text-xs font-mono text-amber-300 mt-3 space-y-1"></div>
       </div>
 
       <!-- Confirm records correct – no changes required -->
       <div class="glass-panel p-4">
-        <h3 class="font-orbitron text-lg text-white mb-1">8 · Confirm records correct — no changes required</h3>
+        <h3 class="font-orbitron text-lg text-white mb-1">9 · Confirm records correct — no changes required</h3>
         <p class="text-xs text-slate-400 mb-3">Use this when the unit's historical records are already correct. It is an attestation: no financial record is created or changed, and the unit is marked separately from corrected units.</p>
         <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
           <div>
@@ -5014,8 +5059,8 @@
           <div><label class="form-label">Status</label><select id="rd-status" class="cyber-input"><option>Active</option><option>Paid</option><option>Partially Paid</option><option>Overdue</option><option>Vacant</option></select></div>
         </div>
         <div class="grid grid-cols-1 md:grid-cols-2 gap-3 mt-3">
-          <div><label class="form-label">Reason for correction (required)</label><textarea id="rd-reason" rows="2" class="cyber-input" placeholder="What records support this correction?"></textarea></div>
-          <div><label class="form-label">Verification note (required when flags appear)</label><textarea id="rd-verification" rows="2" class="cyber-input" placeholder="Receipt / bank statement / audit reference checked"></textarea></div>
+          <div><label class="form-label">Reason for correction (required)</label><textarea id="rd-legacy-reason" rows="2" class="cyber-input" placeholder="What records support this correction?"></textarea></div>
+          <div><label class="form-label">Verification note (required when flags appear)</label><textarea id="rd-legacy-verification" rows="2" class="cyber-input" placeholder="Receipt / bank statement / audit reference checked"></textarea></div>
         </div>
         <div class="flex flex-wrap gap-2 mt-3 items-center">
           <button type="button" id="rd-legacy-preview-btn" class="qc-btn text-xs">Preview correction</button>

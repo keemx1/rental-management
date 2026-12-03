@@ -484,6 +484,12 @@ export const api = {
   reconSave(code, body) {
     return request(`/reconciliation/units/${encodeURIComponent(code)}/save`, { method: 'POST', body: JSON.stringify(body) });
   },
+  reconInterpret(code, body) {
+    return request(`/reconciliation/units/${encodeURIComponent(code)}/interpret`, { method: 'POST', body: JSON.stringify(body) });
+  },
+  reconReopen(code, body) {
+    return request(`/reconciliation/units/${encodeURIComponent(code)}/reopen`, { method: 'POST', body: JSON.stringify(body) });
+  },
   getNotifications() {
     return request('/notifications');
   },
