@@ -95,6 +95,12 @@ Verify correct Paybill numbers and account numbers for each property and unit.
 Use EX504 as verification example (Paybill 544600, Account 872687#EX504).
 Do not invent payment details.
 
+Update 2026-12-03 (fa6f596): the M-Pesa parser now validates at parse time —
+a message paybill must match the registered payment_paybill/till, and a
+`digits#CODE` account token must match the registered account_number_format
+prefix. Unregistered paybills still block approval. The configuration audit
+itself (every property's numbers verified against reality) is still open.
+
 ====================================================
 8. PRIORITY 4 — READ-ONLY 11 BUTTON AUDIT
 ====================================================
@@ -171,15 +177,32 @@ post-rollover data, then verify BH22 water rate (item 3) and re-run the
 full suite.
 
 ====================================================
-14. VPS MIGRATION
+14. VPS MIGRATION — COMPLETE (signed off 2026-12-03)
 ====================================================
-Pending. See docs/DEPLOY_COOLIFY.md for full instructions.
-- Create VPS (8GB, Ubuntu 24.04)
-- Install Coolify
-- Connect GitHub
-- Copy data (PDFs, WhatsApp sessions, uploads, agreements inbox)
-- Cutover after rollover verification
-- Rollback plan documented
+Production runs on the Contabo VPS: 77.216.161.32 (Ubuntu 24.04, 8GB),
+Coolify v4.7.10, app https://dash.gutenbergelite.com. See docs/DEPLOY_COOLIFY.md.
+- [x] Create VPS (8GB, Ubuntu 24.04)          — vmi3803711, Africa/Nairobi
+- [x] Install Coolify                          — v4.7.10, panel on :8000
+- [x] Connect GitHub                           — GitHub App + repo webhook
+                                                 719741548 (auto-deploy on push)
+- [x] Copy data (PDFs, sessions, uploads, agreements inbox)
+                                               — 2343 / 9924 / 0 / 123 files, verified
+- [x] Cutover after rollover verification      — live since 2026-12-02; the 1 Dec
+                                                 rollover ran on the VPS
+- [x] Rollback plan documented                 — DEPLOY_COOLIFY.md §13
+
+Sign-off verification (2026-12-03 07:55 UTC): health 200, WhatsApp session
+connected (baileys), dashboards serving, a push auto-deploys in ~1 minute.
+
+RESIDUAL HARDENING (not blockers):
+1. Automate the VPS volume backups — recipe in DEPLOY_COOLIFY.md §15; one SSH
+   session runs the tar/cron and copies /root/backups off the server. Supabase
+   already backs up the database and storage.
+2. Coolify API access is open to every source (the deploy webhook needs it) —
+   restrict the allowlist when practical.
+3. The old Windows copy must never be started while the VPS is live (one
+   WhatsApp session, one server). Its auto-start is disabled with verbatim
+   backups in docs/migration/windows-auto-start-backup/.
 
 ====================================================
 NOTES
@@ -187,5 +210,9 @@ NOTES
 - All receipts, payment references, dates and transaction histories must be preserved.
 - No live messages should be sent during any correction.
 - Fixture sweep must remain clean.
-- v118 is the current committed version (commit cd27748).
+- v118 is commit cd27748. Since then `main` has moved on and deploys on push:
+  bbccd28 (document path fix), bf68b09 (ZZFI test data removed), 4586daf
+  (exit-invoice "Both"), 1352b2c (Windows auto-start watchdog removed),
+  b9c4084 (webhook test), 5151a2b + 4611313 (Reconciliation Desk, steps 1-2),
+  fa6f596 (M-Pesa account/date parsing).
 - message_logs baseline was 3428 before v118; now 3504 due to real tenant activity.
