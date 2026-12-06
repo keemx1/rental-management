@@ -25,6 +25,12 @@ const path = require('path');
 
 const SESSION_DIR = path.join(__dirname, 'sessions');
 const RECONNECT_DELAY_MS = 5000;
+// If a connect attempt produces neither a QR nor an open connection within this
+// window, the stored session is stale (Baileys will neither resume it nor emit a
+// QR while those creds are on disk). We then wipe the session once and start a
+// fresh pairing so the operator always gets a scannable QR. Valid sessions
+// resume well within this window and are never disturbed.
+const PAIRING_TIMEOUT_MS = 20000;
 
 /**
  * Baileys-based WhatsApp provider.
@@ -63,6 +69,15 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
     /** @type {number} How many times credentials were wiped for fresh pairing */
     this._pairingRefreshCount = 0;
 
+    /** @type {NodeJS.Timeout|null} Pairing-stall watchdog handle */
+    this._pairingWatchdog = null;
+
+    /** @type {boolean} True once the stale-session reset has fired for this attempt */
+    this._staleResetDone = false;
+
+    /** @type {boolean} True once this socket has opened — a paired session must never be wiped */
+    this._everConnected = false;
+
     /** @type {Object|null} Latest Baileys version info */
     this._version = null;
   }
@@ -86,6 +101,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
 
     this._setState('connecting');
     this._createSocket();
+    this._armPairingWatchdog();
   }
 
   /**
@@ -96,6 +112,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
   async disconnect() {
     this._intentionalClose = true;
     this._clearReconnectTimer();
+    this._clearPairingWatchdog();
 
     if (this.sock) {
       try {
@@ -119,6 +136,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
   async logout() {
     this._intentionalClose = true;
     this._clearReconnectTimer();
+    this._clearPairingWatchdog();
 
     if (this.sock) {
       try {
@@ -147,6 +165,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
   async destroy() {
     this._intentionalClose = true;
     this._clearReconnectTimer();
+    this._clearPairingWatchdog();
 
     if (this.sock) {
       try {
@@ -258,6 +277,22 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
    * @private
    */
   _createSocket() {
+    // Close any previous socket BEFORE creating a new one. Without this every
+    // reconnect / fresh-pairing re-init stacks a live socket that fights the new
+    // one for the single WhatsApp session (440 connectionReplaced) and stalls the
+    // event loop — the exact failure behind the earlier production outage. The old
+    // socket's handlers are detached first so its close event cannot interfere.
+    if (this.sock) {
+      const old = this.sock;
+      this.sock = null;
+      try {
+        if (old.ev && typeof old.ev.removeAllListeners === 'function') {
+          old.ev.removeAllListeners();
+        }
+      } catch (_) { /* ignore */ }
+      try { if (typeof old.end === 'function') old.end(); } catch (_) { /* ignore */ }
+    }
+
     this.sock = makeWASocket({
       auth: this.authState,
       printQRInTerminal: false,
@@ -289,7 +324,10 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
         this._setState('connected');
         this.qrCode = null;
         this._clearReconnectTimer();
+        this._clearPairingWatchdog();
         this._pairingRefreshCount = 0;
+        this._staleResetDone = false;
+        this._everConnected = true;
         console.log('[BaileysWhatsApp] connection OPEN');
         this.emit('connected');
         return;
@@ -417,6 +455,9 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
    * @param {string} qr - Raw QR string from Baileys
    */
   async _handleQr(qr) {
+    // A QR is arriving: we're pairing, not stalled — disarm the watchdog first
+    // so it can never fire while the QR image is being generated.
+    this._clearPairingWatchdog();
     try {
       const dataUrl = await QRCode.toDataURL(qr, { width: 300, margin: 2 });
       this.qrCode = dataUrl;
@@ -465,6 +506,68 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
     if (this._reconnectTimer) {
       clearTimeout(this._reconnectTimer);
       this._reconnectTimer = null;
+    }
+  }
+
+  /**
+   * Arm the pairing watchdog. If a connect attempt yields neither a QR nor an
+   * open connection within PAIRING_TIMEOUT_MS the stored session is stale —
+   * Baileys will neither resume it nor emit a QR while those creds are on disk,
+   * so it would silently reconnect-loop forever. We wipe the session once and
+   * restart so the operator always gets a fresh scannable QR. Valid sessions
+   * resume well within the window and are never touched.
+   * @private
+   */
+  _armPairingWatchdog() {
+    this._clearPairingWatchdog();
+    this._pairingWatchdog = setTimeout(() => {
+      this._pairingWatchdog = null;
+      this._onPairingStall();
+    }, PAIRING_TIMEOUT_MS);
+  }
+
+  /**
+   * Clear the pairing watchdog if active.
+   * @private
+   */
+  _clearPairingWatchdog() {
+    if (this._pairingWatchdog) {
+      clearTimeout(this._pairingWatchdog);
+      this._pairingWatchdog = null;
+    }
+  }
+
+  /**
+   * The connect attempt stalled (no QR, no open) — treat the stored session as
+   * stale, wipe it, and restart once to force a fresh pairing QR.
+   * @private
+   */
+  async _onPairingStall() {
+    if (this._intentionalClose) return;
+    // A session that has ever opened is valid: let it reconnect, never wipe it.
+    // Also stop if a QR is already showing or we already recovered once for this
+    // attempt — never loop.
+    if (this._everConnected || this.state === 'connected' || this.qrCode) return;
+    if (this._staleResetDone) return;
+
+    this._staleResetDone = true;
+    this._clearReconnectTimer();
+    console.log(
+      `[BaileysWhatsApp] No QR or connection within ${PAIRING_TIMEOUT_MS / 1000}s — ` +
+      'stale session detected. Clearing it and starting fresh pairing.'
+    );
+    this.qrCode = null;
+    this.authState = null;
+    this.saveCreds = null;
+    this._clearSessionFiles();
+    // Stay CONNECTING (no 'disconnected' emit) so the UI keeps polling and picks
+    // up the fresh QR as soon as it arrives.
+    try {
+      await this.initialize();
+    } catch (err) {
+      console.error('[BaileysWhatsApp] Fresh pairing after stall failed:', err.message);
+      this._setState('disconnected');
+      this.emit('disconnected');
     }
   }
 
