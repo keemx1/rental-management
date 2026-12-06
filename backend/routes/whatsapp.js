@@ -28,6 +28,7 @@ router.get('/status', async (req, res) => {
       connectedAt: stateInfo.connectedAt,
       error: stateInfo.error,
       provider: sessionManager.getProviderType(),
+      diagnostics: stateInfo.diagnostics,
     });
   } catch (err) {
     res.status(500).json({ error: 'Failed to get WhatsApp status' });

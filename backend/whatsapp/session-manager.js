@@ -77,6 +77,9 @@ class SessionManager extends EventEmitter {
       sessionInfo: this._sessionInfo,
       connectedAt: this._connectedAt,
       error: this._error,
+      diagnostics: this._provider && typeof this._provider.getDiagnostics === 'function'
+        ? this._provider.getDiagnostics()
+        : null,
     };
   }
 

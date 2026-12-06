@@ -78,6 +78,9 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
     /** @type {boolean} True once this socket has opened — a paired session must never be wiped */
     this._everConnected = false;
 
+    /** @type {Object|null} Last connection-close details (status/reason/message) for diagnostics */
+    this._lastDisconnect = null;
+
     /** @type {Object|null} Latest Baileys version info */
     this._version = null;
   }
@@ -204,6 +207,23 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
    */
   getQRCode() {
     return this.qrCode;
+  }
+
+  /**
+   * Connection diagnostics for troubleshooting pairing failures (read-only).
+   * Surfaces whether the session thinks it is paired, the last disconnect
+   * reason, and the watchdog/reset state so a silent "no QR" is never a mystery.
+   */
+  getDiagnostics() {
+    return {
+      state: this.state,
+      sessionRegistered: !!(this.authState && this.authState.creds && this.authState.creds.registered),
+      qrPresent: !!this.qrCode,
+      everConnected: this._everConnected,
+      staleResetDone: this._staleResetDone,
+      lastDisconnect: this._lastDisconnect,
+      baileysVersion: Array.isArray(this._version) ? this._version.join('.') : this._version,
+    };
   }
 
   /**
@@ -343,6 +363,12 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
           lastDisconnect?.error?.output?.statusCode;
         const errMessage =
           lastDisconnect?.error?.message || lastDisconnect?.error?.output?.payload?.message || '';
+        this._lastDisconnect = {
+          statusCode: statusCode ?? null,
+          reason: (statusCode != null ? DisconnectReason[statusCode] : null) || 'unknown',
+          message: String(errMessage).substring(0, 300),
+          at: new Date().toISOString(),
+        };
         console.log(
           `[BaileysWhatsApp] connection close: statusCode=${statusCode} (${DisconnectReason[statusCode] || 'unknown'}) intentional=${this._intentionalClose} msg=${String(errMessage).substring(0, 200)}`
         );
