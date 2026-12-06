@@ -13,6 +13,7 @@ const {
   default: makeWASocket,
   useMultiFileAuthState,
   DisconnectReason,
+  Browsers,
   WAMessageStatus,
 } = require('@whiskeysockets/baileys');
 const pino = require('pino');
@@ -330,7 +331,11 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
       auth: this.authState,
       printQRInTerminal: false,
       logger: pino({ level: 'silent' }),
-      browser: ['GEHPM Rental Management', 'Chrome', '145.0.0'],
+      // WhatsApp's [platform, browser, version]. The platform maps to a WhatsApp
+      // WebSubPlatform: an unrecognised platform (we used to send the app name here)
+      // is rejected during pairing (405). Using the macOS platform resolves it
+      // (Baileys #2370 / jfikrat's "use MACOS platform to resolve 405").
+      browser: Browsers.macOS('Chrome'),
       generateHighQualityLinkPreview: false,
       version: this._version,
     });
