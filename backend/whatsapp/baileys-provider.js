@@ -13,7 +13,6 @@ const {
   default: makeWASocket,
   useMultiFileAuthState,
   DisconnectReason,
-  fetchLatestBaileysVersion,
   WAMessageStatus,
 } = require('@whiskeysockets/baileys');
 const pino = require('pino');
@@ -31,6 +30,19 @@ const RECONNECT_DELAY_MS = 5000;
 // fresh pairing so the operator always gets a scannable QR. Valid sessions
 // resume well within this window and are never disturbed.
 const PAIRING_TIMEOUT_MS = 20000;
+
+// WhatsApp Web build version. `fetchLatestBaileysVersion()` currently returns a
+// build WhatsApp REJECTS during pairing — "Connection Failure 405", no QR is ever
+// issued (Baileys issue #2370, confirmed reproducible). Pinning to this known-good
+// build restores pairing. This is a temporary pin: if WhatsApp later rejects it too,
+// update via the WHATSAPP_WA_VERSION env var (e.g. "2.3000.1033893291") or bump
+// DEFAULT_WA_VERSION — no code change needed.
+const DEFAULT_WA_VERSION = [2, 3000, 1033893291];
+function resolveWaVersion() {
+  const env = process.env.WHATSAPP_WA_VERSION;
+  if (env && /^\d+\.\d+\.\d+$/.test(env.trim())) return env.trim().split('.').map(Number);
+  return DEFAULT_WA_VERSION;
+}
 
 /**
  * Baileys-based WhatsApp provider.
@@ -99,8 +111,9 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
     this.authState = state;
     this.saveCreds = saveCreds;
 
-    const { version } = await fetchLatestBaileysVersion();
-    this._version = version;
+    // Pinned WhatsApp Web build (see resolveWaVersion) — the latest build returned
+    // by fetchLatestBaileysVersion() is rejected by WhatsApp during pairing (405).
+    this._version = resolveWaVersion();
 
     this._setState('connecting');
     this._createSocket();
@@ -317,7 +330,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
       auth: this.authState,
       printQRInTerminal: false,
       logger: pino({ level: 'silent' }),
-      browser: ['GEHPM Rental Management', 'Chrome', '1.0.0'],
+      browser: ['GEHPM Rental Management', 'Chrome', '145.0.0'],
       generateHighQualityLinkPreview: false,
       version: this._version,
     });
@@ -513,8 +526,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
         this.authState = state;
         this.saveCreds = saveCreds;
 
-        const { version } = await fetchLatestBaileysVersion();
-        this._version = version;
+        this._version = resolveWaVersion();
 
         this._createSocket();
       } catch (err) {
