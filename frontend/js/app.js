@@ -16234,16 +16234,42 @@ async function waLoadStatus() {
       qrPanel.classList.remove('hidden');
       waShowQr(data.qrCode);
       waStartQrPolling();
-    } else {
+    } else if (state === 'connecting' || state === 'authenticating' || state === 'reconnecting') {
+      // Transitional: keep the user informed and keep polling; don't reset to the
+      // disconnected look or the "Connect" click appears to do nothing.
       info.classList.add('hidden');
       btnConnect.style.display = '';
-      btnConnect.textContent = 'Connect WhatsApp';
-      btnConnect.disabled = false;
+      btnConnect.textContent = 'Connecting…';
+      btnConnect.disabled = true;
       btnDisconnect.style.display = 'none';
       btnLogout.style.display = 'none';
       btnTest.style.display = 'none';
-      qrPanel.classList.add('hidden');
-      waStopQrPolling();
+      qrPanel.classList.remove('hidden');
+      waShowQr(data.qrCode || null); // shows "Generating QR code…" until it arrives
+      waStartQrPolling();
+    } else {
+      // Disconnected/error. If a QR is already available (edge timing), show it
+      // instead of hiding the panel so the scan can still complete.
+      if (data.qrCode) {
+        info.classList.add('hidden');
+        btnConnect.style.display = 'none';
+        btnDisconnect.style.display = 'none';
+        btnLogout.style.display = 'none';
+        btnTest.style.display = 'none';
+        qrPanel.classList.remove('hidden');
+        waShowQr(data.qrCode);
+        waStartQrPolling();
+      } else {
+        info.classList.add('hidden');
+        btnConnect.style.display = '';
+        btnConnect.textContent = 'Connect WhatsApp';
+        btnConnect.disabled = false;
+        btnDisconnect.style.display = 'none';
+        btnLogout.style.display = 'none';
+        btnTest.style.display = 'none';
+        qrPanel.classList.add('hidden');
+        waStopQrPolling();
+      }
     }
 
     if (state === 'connected') {
@@ -16271,14 +16297,19 @@ function waShowQr(qrData) {
 
 async function waConnect() {
   try {
-    document.getElementById('btn-wa-connect').textContent = 'Connecting…';
-    document.getElementById('btn-wa-connect').disabled = true;
+    const btn = document.getElementById('btn-wa-connect');
+    const panel = document.getElementById('wa-qr-panel');
+    if (btn) { btn.textContent = 'Connecting…'; btn.disabled = true; }
+    // Show the QR panel immediately so the click gives visible feedback.
+    if (panel) panel.classList.remove('hidden');
+    waShowQr(null); // "Generating QR code…"
     await api.waConnect();
     waStartPolling();
+    waStartQrPolling(); // pick up the QR as soon as it lands
   } catch (err) {
     alert('Failed to connect: ' + (err.message || err));
-    document.getElementById('btn-wa-connect').textContent = 'Connect WhatsApp';
-    document.getElementById('btn-wa-connect').disabled = false;
+    const btn = document.getElementById('btn-wa-connect');
+    if (btn) { btn.textContent = 'Connect WhatsApp'; btn.disabled = false; }
   }
 }
 
@@ -16536,7 +16567,11 @@ function waStartQrPolling() {
   _waQrPolling = setInterval(async () => {
     try {
       const data = await api.waQR();
-      if (data.qrCode) waShowQr(data.qrCode);
+      if (data.qrCode) {
+        const panel = document.getElementById('wa-qr-panel');
+        if (panel) panel.classList.remove('hidden');
+        waShowQr(data.qrCode);
+      }
     } catch (_) {}
   }, 3000);
 }
