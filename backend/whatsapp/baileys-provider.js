@@ -14,6 +14,7 @@ const {
   useMultiFileAuthState,
   DisconnectReason,
   Browsers,
+  fetchLatestBaileysVersion,
   WAMessageStatus,
 } = require('@whiskeysockets/baileys');
 const pino = require('pino');
@@ -32,17 +33,17 @@ const RECONNECT_DELAY_MS = 5000;
 // resume well within this window and are never disturbed.
 const PAIRING_TIMEOUT_MS = 20000;
 
-// WhatsApp Web build version. `fetchLatestBaileysVersion()` currently returns a
-// build WhatsApp REJECTS during pairing — "Connection Failure 405", no QR is ever
-// issued (Baileys issue #2370, confirmed reproducible). Pinning to this known-good
-// build restores pairing. This is a temporary pin: if WhatsApp later rejects it too,
-// update via the WHATSAPP_WA_VERSION env var (e.g. "2.3000.1033893291") or bump
-// DEFAULT_WA_VERSION — no code change needed.
-const DEFAULT_WA_VERSION = [2, 3000, 1033893291];
-function resolveWaVersion() {
+// WhatsApp Web build version. The 405 "Connection Failure" (no QR ever issued) is
+// `client_too_old` — WhatsApp rejects an OUTDATED web build (Baileys #2370; the
+// maintainer confirms the fix is a CURRENT WA version, not the WEB→MACOS tweak).
+// So always use the live current build from fetchLatestBaileysVersion(). A fixed/
+// pinned build rots and becomes client_too_old. The env override is only for a
+// deliberate temporary pin (e.g. WHATSAPP_WA_VERSION=2.3000.1234567890).
+async function resolveWaVersion() {
   const env = process.env.WHATSAPP_WA_VERSION;
   if (env && /^\d+\.\d+\.\d+$/.test(env.trim())) return env.trim().split('.').map(Number);
-  return DEFAULT_WA_VERSION;
+  const { version } = await fetchLatestBaileysVersion();
+  return version;
 }
 
 /**
@@ -114,7 +115,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
 
     // Pinned WhatsApp Web build (see resolveWaVersion) — the latest build returned
     // by fetchLatestBaileysVersion() is rejected by WhatsApp during pairing (405).
-    this._version = resolveWaVersion();
+    this._version = await resolveWaVersion();
 
     this._setState('connecting');
     this._createSocket();
@@ -331,11 +332,11 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
       auth: this.authState,
       printQRInTerminal: false,
       logger: pino({ level: 'silent' }),
-      // WhatsApp's [platform, browser, version]. The platform maps to a WhatsApp
-      // WebSubPlatform: an unrecognised platform (we used to send the app name here)
-      // is rejected during pairing (405). Using the macOS platform resolves it
-      // (Baileys #2370 / jfikrat's "use MACOS platform to resolve 405").
-      browser: Browsers.macOS('Chrome'),
+      // WhatsApp's [platform, browser, version]. Use the machine's natural
+      // platform (Browsers.appropriate) — the Baileys maintainer warns that
+      // forcing MACOS can look suspicious to WhatsApp. The 405 was a stale WA
+      // version (client_too_old), not the platform.
+      browser: Browsers.appropriate('Chrome'),
       generateHighQualityLinkPreview: false,
       version: this._version,
     });
@@ -531,7 +532,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
         this.authState = state;
         this.saveCreds = saveCreds;
 
-        this._version = resolveWaVersion();
+        this._version = await resolveWaVersion();
 
         this._createSocket();
       } catch (err) {
